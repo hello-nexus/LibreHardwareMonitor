@@ -167,7 +167,8 @@ internal sealed class SuperIOHardware : Hardware, ISuperIoRecovery
             Mutexes.ReleaseIsaBus();
         }
 
-        return true;
+        // Set again only by a write dropped during this pass, which happens only while the chip reads dead.
+        return _superIO is not Nct677X { ControlsNeedReplay: true };
     }
 
     private static byte GetSoftwareValueAsByte(IControl control)

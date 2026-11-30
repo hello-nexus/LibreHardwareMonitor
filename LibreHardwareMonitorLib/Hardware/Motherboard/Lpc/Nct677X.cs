@@ -1594,8 +1594,11 @@ internal class Nct677X : ISuperIO
         WriteByte(FAN_PWM_COMMAND_REG[index], value);
     }
 
-    /// <summary>A mode register that reads 0xFF is the idle pattern of a dead bus, never a mode worth restoring later.</summary>
-    internal static bool IsCapturableDefaultMode(byte mode) => mode != 0xFF;
+    /// <summary>
+    /// A mode byte of 0xFF is the idle pattern of a dead bus only when an independent register also reads idle:
+    /// a header with no real PWM behind it can legitimately read 0xFF on a live chip, and that default is saved as before.
+    /// </summary>
+    internal static bool IsCapturableDefaultMode(byte mode, bool otherRegistersAnswer) => mode != 0xFF || otherRegistersAnswer;
 
     /// <summary>False when the chip's registers read as dead and nothing was saved, so a later call on a live chip saves the real state.</summary>
     private bool SaveDefaultFanControl(int index)
@@ -1605,7 +1608,8 @@ internal class Nct677X : ISuperIO
             if (Chip is not Chip.NCT6683D and not Chip.NCT6686D and not Chip.NCT6687D and not Chip.NCT6687DR)
             {
                 byte mode = ReadByte(FAN_CONTROL_MODE_REG[index]);
-                if (Chip == Chip.NCT6701D && !IsCapturableDefaultMode(mode))
+                // The voltage registers are the probe: a live chip always has a rail that is not 0xFF, unused inputs read zero.
+                if (Chip == Chip.NCT6701D && mode == 0xFF && !IsCapturableDefaultMode(mode, ProbeAnswers()))
                     return false;
 
                 _initialFanControlMode[index] = mode;

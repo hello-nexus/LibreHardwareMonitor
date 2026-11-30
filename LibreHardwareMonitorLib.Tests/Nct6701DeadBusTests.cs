@@ -143,11 +143,12 @@ public class Nct6701DeadBusTests
     }
 
     [Theory]
-    [InlineData(0xFF, false)]
-    [InlineData(0x00, true)]
-    [InlineData(0x10, true)]
-    public void A_mode_register_reading_idle_is_never_captured_as_the_default(byte mode, bool capturable)
+    [InlineData(0xFF, false, false)]
+    [InlineData(0xFF, true, true)]
+    [InlineData(0x00, false, true)]
+    [InlineData(0x10, true, true)]
+    public void A_mode_register_reading_idle_is_refused_only_when_the_rest_of_the_chip_is_idle_too(byte mode, bool otherRegistersAnswer, bool capturable)
     {
-        Assert.Equal(capturable, Nct677X.IsCapturableDefaultMode(mode));
+        Assert.Equal(capturable, Nct677X.IsCapturableDefaultMode(mode, otherRegistersAnswer));
     }
 }
