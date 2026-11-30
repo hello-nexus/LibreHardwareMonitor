@@ -94,4 +94,60 @@ public class Nct6701DeadBusTests
 
         Assert.Equal(0, tally.Consecutive);
     }
+
+    [Fact]
+    public void Dead_then_live_without_a_repair_flags_a_control_replay()
+    {
+        var tally = new DeadSweepTally();
+        tally.Begin();
+        tally.Record(0xFF);
+        tally.End();
+        Assert.False(tally.ReplayNeeded);
+
+        tally.Begin();
+        tally.Record(0x5C);
+        tally.End();
+
+        Assert.True(tally.ReplayNeeded);
+        tally.ClearReplay();
+        Assert.False(tally.ReplayNeeded);
+    }
+
+    [Fact]
+    public void A_chip_that_stays_live_never_flags_a_replay()
+    {
+        var tally = new DeadSweepTally();
+        for (int i = 0; i < 3; i++)
+        {
+            tally.Begin();
+            tally.Record(0x5C);
+            tally.End();
+        }
+
+        Assert.False(tally.ReplayNeeded);
+    }
+
+    [Fact]
+    public void Reset_after_a_repair_and_a_dropped_write_both_flag_a_replay()
+    {
+        var repaired = new DeadSweepTally();
+        repaired.Begin();
+        repaired.Record(0xFF);
+        repaired.End();
+        repaired.Reset();
+        Assert.True(repaired.ReplayNeeded);
+
+        var dropped = new DeadSweepTally();
+        dropped.RequestReplay();
+        Assert.True(dropped.ReplayNeeded);
+    }
+
+    [Theory]
+    [InlineData(0xFF, false)]
+    [InlineData(0x00, true)]
+    [InlineData(0x10, true)]
+    public void A_mode_register_reading_idle_is_never_captured_as_the_default(byte mode, bool capturable)
+    {
+        Assert.Equal(capturable, Nct677X.IsCapturableDefaultMode(mode));
+    }
 }

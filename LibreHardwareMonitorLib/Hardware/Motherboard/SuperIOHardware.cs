@@ -130,10 +130,20 @@ internal sealed class SuperIOHardware : Hardware, ISuperIoRecovery
         return false;
     }
 
+    public bool ControlsNeedReplay => _superIO is Nct677X { SupportsDeadRecovery: true } nct && nct.ControlsNeedReplay;
+
     public bool ReapplyControls()
     {
+        // While the chip reads dead every write is gated off, so a replay now would report success having written nothing.
+        if (ConsecutiveDeadSweeps > 0)
+            return false;
+
         if (!Mutexes.WaitIsaBus(500))
             return false;
+
+        // Cleared before the writes so a write that is dropped during the replay asks for the next one.
+        if (_superIO is Nct677X nct)
+            nct.ClearControlsReplay();
 
         try
         {

@@ -17,12 +17,15 @@ public interface ISuperIoRecovery
     /// <summary>Consecutive updates in which every register read returned 0xFF; zero while the chip answers.</summary>
     int ConsecutiveDeadSweeps { get; }
 
+    /// <summary>True when controls may be out of step with the chip (it was dead, or a write was dropped) and a replay is due.</summary>
+    bool ControlsNeedReplay { get; }
+
     /// <summary>Re-runs this chip's logical device activation, i/o lock clear and base address read. True when its registers answer again.</summary>
     bool TryReinitialize(out string detail);
 
     /// <summary>
     /// Writes the software duty or the BIOS-default request the sensor controls hold, as they were before the chip went dead.
-    /// False when the bus was busy and nothing was written; call it again.
+    /// False when nothing was written, because the bus was busy or the chip reads dead again; call it again later.
     /// </summary>
     bool ReapplyControls();
 }

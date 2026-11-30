@@ -16,9 +16,17 @@ internal sealed class DeadSweepTally
     private int _idleReads;
     private bool _active;
     private int _consecutive;
+    private volatile bool _replayNeeded;
 
     /// <summary>Consecutive finished sweeps that were dead; zero after a sweep with any live read.</summary>
     public int Consecutive => System.Threading.Volatile.Read(ref _consecutive);
+
+    /// <summary>Set when the chip went from dead back to live, or a control write was dropped; cleared once the controls are replayed.</summary>
+    public bool ReplayNeeded => _replayNeeded;
+
+    public void RequestReplay() => _replayNeeded = true;
+
+    public void ClearReplay() => _replayNeeded = false;
 
     public void Begin()
     {
@@ -42,6 +50,9 @@ internal sealed class DeadSweepTally
     {
         _active = false;
         bool dead = _reads > 0 && _idleReads == _reads;
+        if (!dead && _consecutive > 0)
+            _replayNeeded = true;
+
         System.Threading.Volatile.Write(ref _consecutive, dead ? _consecutive + 1 : 0);
         return dead;
     }
@@ -49,6 +60,9 @@ internal sealed class DeadSweepTally
     public void Reset()
     {
         _active = false;
+        if (_consecutive > 0)
+            _replayNeeded = true;
+
         System.Threading.Volatile.Write(ref _consecutive, 0);
     }
 }

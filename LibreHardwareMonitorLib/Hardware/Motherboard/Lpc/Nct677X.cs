@@ -702,6 +702,11 @@ internal class Nct677X : ISuperIO
     /// <summary>Consecutive updates in which every register read returned 0xFF; zero while the chip answers.</summary>
     public int ConsecutiveDeadSweeps => _deadSweeps.Consecutive;
 
+    /// <summary>True when the chip was dead or a control write was dropped since controls were last replayed.</summary>
+    public bool ControlsNeedReplay => _deadSweeps.ReplayNeeded;
+
+    public void ClearControlsReplay() => _deadSweeps.ClearReplay();
+
     public void SetControl(int index, byte? value)
     {
         if (!_isNuvotonVendor)
@@ -723,7 +728,13 @@ internal class Nct677X : ISuperIO
 
         if (value.HasValue)
         {
-            SaveDefaultFanControl(index);
+            if (!SaveDefaultFanControl(index))
+            {
+                // The registers read as a dead bus; the write would be lost, so replay it once the chip answers.
+                _deadSweeps.RequestReplay();
+                Mutexes.ReleaseIsaBus();
+                return;
+            }
 
             if (Chip is not Chip.NCT6683D and not Chip.NCT6686D and not Chip.NCT6687D and not Chip.NCT6687DR)
             {
@@ -1583,13 +1594,21 @@ internal class Nct677X : ISuperIO
         WriteByte(FAN_PWM_COMMAND_REG[index], value);
     }
 
-    private void SaveDefaultFanControl(int index)
+    /// <summary>A mode register that reads 0xFF is the idle pattern of a dead bus, never a mode worth restoring later.</summary>
+    internal static bool IsCapturableDefaultMode(byte mode) => mode != 0xFF;
+
+    /// <summary>False when the chip's registers read as dead and nothing was saved, so a later call on a live chip saves the real state.</summary>
+    private bool SaveDefaultFanControl(int index)
     {
         if (!_restoreDefaultFanControlRequired[index])
         {
             if (Chip is not Chip.NCT6683D and not Chip.NCT6686D and not Chip.NCT6687D and not Chip.NCT6687DR)
             {
-                _initialFanControlMode[index] = ReadByte(FAN_CONTROL_MODE_REG[index]);
+                byte mode = ReadByte(FAN_CONTROL_MODE_REG[index]);
+                if (Chip == Chip.NCT6701D && !IsCapturableDefaultMode(mode))
+                    return false;
+
+                _initialFanControlMode[index] = mode;
             }
             else if (Chip is Chip.NCT6687DR)
             {
@@ -1613,6 +1632,8 @@ internal class Nct677X : ISuperIO
             _initialFanPwmCommand[index] = ReadByte(FAN_PWM_COMMAND_REG[index]);
             _restoreDefaultFanControlRequired[index] = true;
         }
+
+        return true;
     }
 
     private void RestoreDefaultFanControl(int index)
