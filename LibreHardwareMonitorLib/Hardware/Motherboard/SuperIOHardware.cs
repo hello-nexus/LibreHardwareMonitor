@@ -13,7 +13,7 @@ using LibreHardwareMonitor.Hardware.Motherboard.Lpc;
 
 namespace LibreHardwareMonitor.Hardware.Motherboard;
 
-internal sealed class SuperIOHardware : Hardware
+internal sealed class SuperIOHardware : Hardware, ISuperIoRecovery
 {
     private readonly List<Sensor> _controls = [];
     private readonly List<Sensor> _fans = [];
@@ -117,7 +117,50 @@ internal sealed class SuperIOHardware : Hardware
         }
     }
 
-    private static byte GetSoftwareValueAsByte(LibreHardwareMonitor.Hardware.Control control)
+    public bool SupportsDeadRecovery => _superIO is Nct677X { SupportsDeadRecovery: true };
+
+    public int ConsecutiveDeadSweeps => _superIO is Nct677X nct ? nct.ConsecutiveDeadSweeps : 0;
+
+    public bool TryReinitialize(out string detail)
+    {
+        if (_superIO is Nct677X nct)
+            return nct.TryReinitialize(out detail);
+
+        detail = "chip not supported";
+        return false;
+    }
+
+    public bool ReapplyControls()
+    {
+        if (!Mutexes.WaitIsaBus(500))
+            return false;
+
+        try
+        {
+            // One bus hold for the whole replay, so no control is written while another still holds its old value.
+            foreach (Sensor sensor in _controls)
+            {
+                IControl control = sensor.Control;
+                switch (control.ControlMode)
+                {
+                    case ControlMode.Software:
+                        _superIO.SetControl(sensor.Index, GetSoftwareValueAsByte(control));
+                        break;
+                    case ControlMode.Default:
+                        _superIO.SetControl(sensor.Index, null);
+                        break;
+                }
+            }
+        }
+        finally
+        {
+            Mutexes.ReleaseIsaBus();
+        }
+
+        return true;
+    }
+
+    private static byte GetSoftwareValueAsByte(IControl control)
     {
         const float percentToByteRatio = 2.55f;
         float value = control.SoftwareValue * percentToByteRatio;

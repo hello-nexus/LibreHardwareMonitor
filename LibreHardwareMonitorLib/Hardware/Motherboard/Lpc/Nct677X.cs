@@ -48,7 +48,7 @@ internal class Nct677X : ISuperIO
 
     // Chip identity
     private readonly LpcPort _lpcPort;
-    private readonly ushort _port;
+    private ushort _port;
     private readonly byte _revision;
     private readonly bool _isNuvotonVendor;
 
@@ -78,6 +78,16 @@ internal class Nct677X : ISuperIO
     private readonly byte[] _initialFanControlMode = new byte[7];
     private readonly byte[] _initialFanPwmCommand = new byte[7];
     private readonly bool[] _restoreDefaultFanControlRequired = new bool[7];
+
+    // Dead-bus tracking, NCT6701D only: a locked, deactivated or relocated hardware-monitor space reads 0xFF everywhere.
+    private const byte NCT6701D_CHIP_ID = 0xD8;
+    private const byte CHIP_ID_REGISTER = 0x20;
+    private const byte CHIP_REVISION_REGISTER = 0x21;
+    private const byte HARDWARE_MONITOR_LDN = 0x0B;
+    private const byte LOGICAL_DEVICE_ACTIVATE_REGISTER = 0x30;
+    private const byte BASE_ADDRESS_REGISTER = 0x60;
+    private const byte ALTERNATE_BASE_ADDRESS_REGISTER = 0x64;
+    private readonly DeadSweepTally _deadSweeps = new();
 
     public Nct677X(LpcPort lpcPort, Chip chip, byte revision, ushort port)
     {
@@ -686,6 +696,12 @@ internal class Nct677X : ISuperIO
     public void WriteGpio(int index, byte value)
     { }
 
+    /// <summary>True for the one chip whose dead-bus state is detected and repaired.</summary>
+    public bool SupportsDeadRecovery => Chip == Chip.NCT6701D && _isNuvotonVendor;
+
+    /// <summary>Consecutive updates in which every register read returned 0xFF; zero while the chip answers.</summary>
+    public int ConsecutiveDeadSweeps => _deadSweeps.Consecutive;
+
     public void SetControl(int index, byte? value)
     {
         if (!_isNuvotonVendor)
@@ -695,6 +711,11 @@ internal class Nct677X : ISuperIO
             throw new ArgumentOutOfRangeException(nameof(index));
 
         if (Chip is Chip.NCT6687DR && !IsNct6687DrFanControlValid(index))
+            return;
+
+        // A write to a dead chip is lost and the save-default step would capture 0xFF as the BIOS state.
+        // The caller's control state is replayed by ReapplyControls once the chip answers again.
+        if (SupportsDeadRecovery && _deadSweeps.Consecutive > 0)
             return;
 
         if (!Mutexes.WaitIsaBus(10))
@@ -774,6 +795,10 @@ internal class Nct677X : ISuperIO
 
         if (!Mutexes.WaitIsaBus(10))
             return;
+
+        bool tracksDeadSweeps = SupportsDeadRecovery;
+        if (tracksDeadSweeps)
+            _deadSweeps.Begin();
 
         DisableIOSpaceLock();
 
@@ -1071,7 +1096,112 @@ internal class Nct677X : ISuperIO
             }
         }
 
+        if (tracksDeadSweeps)
+            _deadSweeps.End();
+
         Mutexes.ReleaseIsaBus();
+    }
+
+    /// <summary>
+    /// Repairs an NCT6701D whose hardware-monitor space went dead: re-enters configuration mode, checks the chip still answers there,
+    /// re-activates the logical device, clears the i/o space lock and re-reads the base address. Each step writes only when the chip
+    /// is actually in the bad state, so running it on a healthy chip changes nothing.
+    /// </summary>
+    public bool TryReinitialize(out string detail)
+    {
+        if (!SupportsDeadRecovery)
+        {
+            detail = "chip not supported";
+            return false;
+        }
+
+        if (!Mutexes.WaitIsaBus(500))
+        {
+            detail = "ISA bus busy";
+            return false;
+        }
+
+        try
+        {
+            var steps = new StringBuilder();
+            ushort newPort;
+
+            _lpcPort.WinbondNuvotonFintekEnter();
+            try
+            {
+                byte id = _lpcPort.ReadByte(CHIP_ID_REGISTER);
+                byte revision = _lpcPort.ReadByte(CHIP_REVISION_REGISTER);
+                if (id != NCT6701D_CHIP_ID || revision != _revision)
+                {
+                    detail = string.Format(CultureInfo.InvariantCulture, "config space answers 0x{0:X2}{1:X2}, expected 0x{2:X2}{3:X2}", id, revision, NCT6701D_CHIP_ID, _revision);
+                    return false;
+                }
+
+                _lpcPort.Select(HARDWARE_MONITOR_LDN);
+
+                if (_lpcPort.ReadByte(LOGICAL_DEVICE_ACTIVATE_REGISTER) == 0)
+                {
+                    _lpcPort.WriteByte(LOGICAL_DEVICE_ACTIVATE_REGISTER, 0x01);
+                    steps.Append("ldn reactivated, ");
+                }
+
+                _lpcPort.NuvotonDisableIOSpaceLock();
+
+                newPort = _lpcPort.ReadWord(BASE_ADDRESS_REGISTER);
+                if (IsInvalidRuntimeBase(newPort))
+                    newPort = _lpcPort.ReadWord(ALTERNATE_BASE_ADDRESS_REGISTER);
+
+                if ((newPort & 0x07) == 0x05)
+                    newPort &= 0xFFF8;
+            }
+            finally
+            {
+                _lpcPort.WinbondNuvotonFintekExit();
+            }
+
+            if (IsInvalidRuntimeBase(newPort))
+            {
+                detail = string.Format(CultureInfo.InvariantCulture, "base address 0x{0:X4} invalid", newPort);
+                return false;
+            }
+
+            if (newPort != _port)
+            {
+                steps.Append(string.Format(CultureInfo.InvariantCulture, "base 0x{0:X4} -> 0x{1:X4}, ", _port, newPort));
+                _port = newPort;
+            }
+
+            if (!ProbeAnswers())
+            {
+                detail = steps.Append("registers still read 0xFF").ToString();
+                return false;
+            }
+
+            _deadSweeps.Reset();
+            detail = steps.Append("registers answer").ToString();
+            return true;
+        }
+        finally
+        {
+            Mutexes.ReleaseIsaBus();
+        }
+    }
+
+    // Any voltage register reading something other than the idle pattern proves the register space is back.
+    private bool ProbeAnswers()
+    {
+        foreach (ushort register in _voltageRegisters)
+        {
+            if (ReadByte(register) != 0xFF)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsInvalidRuntimeBase(ushort address)
+    {
+        return address < 0x100 || (address & 0xF007) != 0;
     }
 
     /// <inheritdoc />
@@ -1248,6 +1378,13 @@ internal class Nct677X : ISuperIO
     }
 
     private byte ReadByte(ushort address)
+    {
+        byte value = ReadByteCore(address);
+        _deadSweeps.Record(value);
+        return value;
+    }
+
+    private byte ReadByteCore(ushort address)
     {
         if (Chip is not Chip.NCT6683D and not Chip.NCT6686D and not Chip.NCT6687D and not Chip.NCT6687DR)
         {
@@ -1558,9 +1695,10 @@ internal class Nct677X : ISuperIO
         _lpcPort.WinbondNuvotonFintekExit();
     }
 
-    private static float? DecodeNct6701Temperature(byte rawTemperature)
+    // 0xFF is what a dead or locked register space returns for every read, not a -1 degree reading.
+    internal static float? DecodeNct6701Temperature(byte rawTemperature)
     {
-        return rawTemperature is 0x00 or 0xA0 or (>= 0x7E and <= 0x80)
+        return rawTemperature is 0x00 or 0xA0 or 0xFF or (>= 0x7E and <= 0x80)
             ? null
             : (sbyte)rawTemperature;
     }
