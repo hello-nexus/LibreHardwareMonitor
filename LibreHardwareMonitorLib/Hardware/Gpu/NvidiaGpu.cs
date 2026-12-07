@@ -102,11 +102,17 @@ internal sealed class NvidiaGpu : GenericGpu
     }
 
     public NvidiaGpu(int adapterIndex, NvApi.NvPhysicalGpuHandle handle, NvApi.NvDisplayHandle? displayHandle, ISettings settings)
+        : this(adapterIndex, adapterIndex, handle, displayHandle, settings)
+    { }
+
+    /// <summary>The identifier index is kept apart from the NVAPI adapter index so a rescan never reuses one a live GPU holds.</summary>
+    internal NvidiaGpu(int adapterIndex, int identifierIndex, NvApi.NvPhysicalGpuHandle handle, NvApi.NvDisplayHandle? displayHandle, ISettings settings)
         : base(GetName(handle),
-               new Identifier("gpu-nvidia", adapterIndex.ToString(CultureInfo.InvariantCulture)),
+               new Identifier("gpu-nvidia", identifierIndex.ToString(CultureInfo.InvariantCulture)),
                settings)
     {
         _adapterIndex = adapterIndex;
+        IdentifierIndex = identifierIndex;
         _handle = handle;
         _displayHandle = displayHandle;
 
@@ -607,6 +613,8 @@ internal sealed class NvidiaGpu : GenericGpu
             return _d3dDeviceId != null ? D3DDisplayDevice.GetActualDeviceIdentifier(_d3dDeviceId) : null;
         }
     }
+
+    internal int IdentifierIndex { get; }
 
     public override HardwareType HardwareType
     {

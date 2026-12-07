@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using LibreHardwareMonitor.Hardware.Cpu;
@@ -50,11 +51,14 @@ internal class IntelGpuGroup : IGroup
                 try
                 {
                     var handles = IntelGcl.GetDeviceHandles();
+                    // Identical cards share a PCI device id; bus order decides which keeps the bare one, so it holds across boots.
+                    var identifierIds = new HashSet<string>(StringComparer.Ordinal);
                     _report.Append("Device handles found: ");
                     _report.AppendLine(handles.Length.ToString(CultureInfo.InvariantCulture));
 
-                    foreach (var handle in handles)
+                    foreach (var handle in handles.OrderBy(IntelDiscreteGpu.GetBusOrder))
                     {
+                        string identifierId = null;
                         try
                         {
                             // Skip integrated GPUs — they are handled separately by IntelIntegratedGpu
@@ -73,7 +77,8 @@ internal class IntelGpuGroup : IGroup
                                 continue;
                             }
 
-                            var gpu = new IntelDiscreteGpu(handle, settings);
+                            identifierId = GpuIdentifiers.Unique(IntelDiscreteGpu.GetDeviceId(handle), identifierIds);
+                            var gpu = new IntelDiscreteGpu(handle, identifierId, settings);
                             if (gpu.IsValid)
                             {
                                 _report.Append("Discrete GPU: ");
@@ -87,11 +92,15 @@ internal class IntelGpuGroup : IGroup
                             }
                             else
                             {
+                                identifierIds.Remove(identifierId);
                                 _report.AppendLine("Skipped invalid GPU device");
                             }
                         }
                         catch (Exception ex)
                         {
+                            if (identifierId != null)
+                                identifierIds.Remove(identifierId);
+
                             _report.Append("Failed to create IntelDiscreteGpu: ");
                             _report.AppendLine(ex.Message);
                             _report.AppendLine(ex.StackTrace);

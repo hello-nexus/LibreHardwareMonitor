@@ -181,7 +181,8 @@ internal class NvidiaGroup : IGroup, IHardwareChanged
 
             displayHandles.TryGetValue(handle, out NvApi.NvDisplayHandle displayHandle);
 
-            NvidiaGpu gpu = new(i, handle, displayHandle, _settings);
+            int identifierIndex = GpuIdentifiers.FreeIndex(_hardwareByHandle.Values.Select(g => g.IdentifierIndex));
+            NvidiaGpu gpu = new(i, identifierIndex, handle, displayHandle, _settings);
             _hardwareByHandle.Add(handle, gpu);
             _hardware.Add(gpu);
 

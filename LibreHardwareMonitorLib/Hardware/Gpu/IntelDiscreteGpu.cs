@@ -77,7 +77,12 @@ internal sealed class IntelDiscreteGpu : GenericGpu
     private IntelGcl.ctl_power_telemetry_t _telemetry;
 
     public IntelDiscreteGpu(IntelGcl.ctl_device_adapter_handle_t handle, ISettings settings)
-        : base(GetDeviceName(handle), new Identifier("gpu-intel", GetDeviceId(handle)), settings)
+        : this(handle, GetDeviceId(handle), settings)
+    { }
+
+    /// <summary>The identifier carries the PCI device id made unique among identical cards by <see cref="GpuIdentifiers.Unique" />.</summary>
+    internal IntelDiscreteGpu(IntelGcl.ctl_device_adapter_handle_t handle, string identifierId, ISettings settings)
+        : base(GetDeviceName(handle), new Identifier("gpu-intel", identifierId), settings)
     {
         _handle = handle;
         IsValid = false;
@@ -168,7 +173,17 @@ internal sealed class IntelDiscreteGpu : GenericGpu
         return "Intel GPU";
     }
 
-    private static string GetDeviceId(IntelGcl.ctl_device_adapter_handle_t handle)
+    /// <summary>PCI bus, device and function packed into one sortable key; unreadable sorts last.</summary>
+    internal static int GetBusOrder(IntelGcl.ctl_device_adapter_handle_t handle)
+    {
+        if (!TryGetDeviceProperties(handle, out IntelGcl.ctl_device_adapter_properties_t properties))
+            return int.MaxValue;
+
+        IntelGcl.ctl_adapter_bdf_t bdf = properties.adapter_bdf;
+        return (bdf.bus << 16) | (bdf.device << 8) | bdf.function;
+    }
+
+    internal static string GetDeviceId(IntelGcl.ctl_device_adapter_handle_t handle)
     {
         if (TryGetDeviceProperties(handle, out IntelGcl.ctl_device_adapter_properties_t properties))
         {
