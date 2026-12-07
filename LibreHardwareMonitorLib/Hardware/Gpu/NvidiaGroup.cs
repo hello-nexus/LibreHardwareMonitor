@@ -168,6 +168,8 @@ internal class NvidiaGroup : IGroup, IHardwareChanged
             {
                 _hardwareByHandle.Remove(pair.Key);
                 _hardware.Remove(pair.Value);
+                // Before kept GPUs take new positions, so no two report the same one.
+                pair.Value.AdapterIndex = -1;
                 removed.Add(pair.Value);
             }
         }
@@ -176,8 +178,12 @@ internal class NvidiaGroup : IGroup, IHardwareChanged
         {
             NvApi.NvPhysicalGpuHandle handle = handles[i];
 
-            if (_hardwareByHandle.ContainsKey(handle))
+            if (_hardwareByHandle.TryGetValue(handle, out NvidiaGpu kept))
+            {
+                // NVAPI order can shift when another GPU appears or drops.
+                kept.AdapterIndex = i;
                 continue;
+            }
 
             displayHandles.TryGetValue(handle, out NvApi.NvDisplayHandle displayHandle);
 

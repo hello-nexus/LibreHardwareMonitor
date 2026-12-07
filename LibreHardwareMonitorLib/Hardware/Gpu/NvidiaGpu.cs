@@ -15,9 +15,9 @@ using Microsoft.Win32;
 
 namespace LibreHardwareMonitor.Hardware.Gpu;
 
-internal sealed class NvidiaGpu : GenericGpu
+internal sealed class NvidiaGpu : GenericGpu, INvidiaAdapter
 {
-    private readonly int _adapterIndex;
+    private volatile int _adapterIndex;
     private readonly bool _busIdKnown;
     private readonly uint _busId;
     private readonly Sensor[] _clocks;
@@ -615,6 +615,12 @@ internal sealed class NvidiaGpu : GenericGpu
     }
 
     internal int IdentifierIndex { get; }
+
+    public int AdapterIndex
+    {
+        get => _adapterIndex;
+        internal set => _adapterIndex = value;
+    }
 
     public override HardwareType HardwareType
     {
@@ -1657,6 +1663,8 @@ internal sealed class NvidiaGpu : GenericGpu
 
     public override void Close()
     {
+        // A closed GPU no longer owns any NVAPI position.
+        _adapterIndex = -1;
         _pawnNvidia?.Close();
 
         if (_fanControls != null)
