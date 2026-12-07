@@ -51,6 +51,9 @@ internal sealed class NvidiaGpu : GenericGpu, INvidiaAdapter
     private readonly Sensor _pcieThroughputRx;
     private readonly Sensor _pcieThroughputTx;
     private readonly Sensor[] _powers;
+    // NvAPI power topology costs ~18 ms of CPU per call on a Gigabyte RTX card; the percent-of-TDP loads it feeds do not need 1 Hz.
+    internal const long PowerTopologyIntervalMs = 5000;
+    private long? _powerTopologyReadAtMs;
     private readonly Sensor _powerUsage;
     private readonly Sensor _coreVoltage;
     private readonly Sensor[] _temperatures;
@@ -792,7 +795,7 @@ internal sealed class NvidiaGpu : GenericGpu, INvidiaAdapter
                 }
             }
 
-            if (_powers is { Length: > 0 })
+            if (_powers is { Length: > 0 } && PowerTopologyDue(ref _powerTopologyReadAtMs, Environment.TickCount64))
             {
                 NvApi.NvPowerTopology powerTopology = GetPowerTopology(out status);
                 if (status == NvApi.NvStatus.OK && powerTopology.Count > 0)
@@ -1557,6 +1560,15 @@ internal sealed class NvidiaGpu : GenericGpu, INvidiaAdapter
 
         status = NvApi.NvAPI_GPU_GetUsages(_handle, ref usages);
         return status == NvApi.NvStatus.OK ? usages : default;
+    }
+
+    internal static bool PowerTopologyDue(ref long? lastReadMs, long nowMs)
+    {
+        if (lastReadMs is { } last && nowMs - last < PowerTopologyIntervalMs)
+            return false;
+
+        lastReadMs = nowMs;
+        return true;
     }
 
     private NvApi.NvPowerTopology GetPowerTopology(out NvApi.NvStatus status)
