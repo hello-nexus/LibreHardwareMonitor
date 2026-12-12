@@ -53,16 +53,32 @@ internal class AmdGpuGroup : IGroup
                             uint device = 0;
                             AtiAdlxx.ADLGcnInfo gcnInfo = new();
                             AtiAdlxx.ADLPMLogSupportInfo pmLogSupportInfo = new();
-                            AtiAdlxx.ADL2_Adapter_Active_Get(_context, adapterInfo[i].AdapterIndex, out int isActive);
+                            AtiAdlxx.ADLStatus activeStatus = AtiAdlxx.ADL2_Adapter_Active_Get(_context, adapterInfo[i].AdapterIndex, out int isActive);
 
+                            string gcnDiag;
                             if (AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_GcnAsicInfo_Get)))
                             {
-                                AtiAdlxx.ADL2_GcnAsicInfo_Get(_context, adapterInfo[i].AdapterIndex, ref gcnInfo);
+                                AtiAdlxx.ADLStatus gcnStatus = AtiAdlxx.ADL2_GcnAsicInfo_Get(_context, adapterInfo[i].AdapterIndex, ref gcnInfo);
+                                gcnDiag = $"ADL2_GcnAsicInfo_Get={gcnStatus}(family={gcnInfo.ASICFamilyId},rev={gcnInfo.ASICRevisionId})";
+                            }
+                            else
+                            {
+                                gcnDiag = "ADL2_GcnAsicInfo_Get=missing";
                             }
 
                             int adapterId = -1;
+                            string idDiag;
                             if (AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Adapter_ID_Get)))
-                                AtiAdlxx.ADL2_Adapter_ID_Get(_context, adapterInfo[i].AdapterIndex, out adapterId);
+                            {
+                                AtiAdlxx.ADLStatus idStatus = AtiAdlxx.ADL2_Adapter_ID_Get(_context, adapterInfo[i].AdapterIndex, out adapterId);
+                                idDiag = $"ADL2_Adapter_ID_Get={idStatus}(0x{adapterId:X})";
+                            }
+                            else
+                            {
+                                idDiag = "ADL2_Adapter_ID_Get=missing";
+                            }
+
+                            string groupDiag = $"ADL2_Adapter_Active_Get={activeStatus}(active={isActive}); {gcnDiag}; {idDiag}";
 
                             _report.Append("AdapterIndex: ");
                             _report.AppendLine(i.ToString(CultureInfo.InvariantCulture));
@@ -116,11 +132,11 @@ internal class AmdGpuGroup : IGroup
                             {
                                 if (sensorsSupported > 0)
                                 {
-                                    _hardware.Add(new AmdGpu(_context, adapterInfo[i], gcnInfo, settings));
+                                    _hardware.Add(new AmdGpu(_context, adapterInfo[i], gcnInfo, settings, groupDiag));
                                 }
                                 else
                                 {
-                                    potentialHardware.Add(new AmdGpu(_context, adapterInfo[i], gcnInfo, settings));
+                                    potentialHardware.Add(new AmdGpu(_context, adapterInfo[i], gcnInfo, settings, groupDiag));
                                 }
                             }
 

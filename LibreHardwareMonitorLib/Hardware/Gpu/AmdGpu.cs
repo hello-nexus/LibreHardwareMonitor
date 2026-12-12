@@ -5,6 +5,7 @@
 // All Rights Reserved.
 
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -13,8 +14,10 @@ using LibreHardwareMonitor.Interop;
 
 namespace LibreHardwareMonitor.Hardware.Gpu;
 
-internal sealed class AmdGpu : GenericGpu
+internal sealed class AmdGpu : GenericGpu, IAmdGpuDiagnostics
 {
+    private List<string> _initCalls;
+    private readonly string _initDiagnostics;
     private readonly AtiAdlxx.ADLAdapterInfo _adapterInfo;
     private readonly AtiAdlxx.ADLPMLogStartOutput _adlPMLogStartOutput;
     private readonly AtiAdlxx.ADLPMLogSupportInfo _adlPMLogSupportInfo;
@@ -65,9 +68,15 @@ internal sealed class AmdGpu : GenericGpu
     private readonly ushort _pmLogSampleRate = 1000;
     private bool _overdrive8LogExists;
 
-    public AmdGpu(IntPtr amdContext, AtiAdlxx.ADLAdapterInfo adapterInfo, AtiAdlxx.ADLGcnInfo gcnInfo, ISettings settings)
+    public AmdGpu(IntPtr amdContext, AtiAdlxx.ADLAdapterInfo adapterInfo, AtiAdlxx.ADLGcnInfo gcnInfo, ISettings settings, string groupInitDiagnostics = null)
         : base(adapterInfo.AdapterName.Trim(), new Identifier("gpu-amd", adapterInfo.AdapterIndex.ToString(CultureInfo.InvariantCulture)), settings)
     {
+        _initCalls = new List<string>();
+        if (!string.IsNullOrEmpty(groupInitDiagnostics))
+        {
+            _initCalls.Add(groupInitDiagnostics);
+        }
+
         _context = amdContext;
         _adlGcnInfo = gcnInfo;
         _adapterInfo = adapterInfo;
@@ -152,98 +161,170 @@ internal sealed class AmdGpu : GenericGpu
         }
 
         AtiAdlxx.ADLMemoryInfoX4 memoryInfo = new();
-        if (AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Adapter_MemoryInfoX4_Get)) &&
-            AtiAdlxx.ADL2_Adapter_MemoryInfoX4_Get(_context, _adapterInfo.AdapterIndex, out memoryInfo) == AtiAdlxx.ADLStatus.ADL_OK)
+        if (AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Adapter_MemoryInfoX4_Get)))
         {
-            _memoryTotal.Value = memoryInfo.iMemorySize;
-            ActivateSensor(_memoryTotal);
+            AtiAdlxx.ADLStatus memStatus = AtiAdlxx.ADL2_Adapter_MemoryInfoX4_Get(_context, _adapterInfo.AdapterIndex, out memoryInfo);
+            RecordInit($"ADL2_Adapter_MemoryInfoX4_Get={memStatus}");
+            if (memStatus == AtiAdlxx.ADLStatus.ADL_OK)
+            {
+                _memoryTotal.Value = memoryInfo.iMemorySize;
+                ActivateSensor(_memoryTotal);
+            }
+        }
+        else
+        {
+            RecordInit("ADL2_Adapter_MemoryInfoX4_Get=missing");
         }
 
         int supported = 0;
         int enabled = 0;
         int version = 0;
 
-        if (AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Adapter_FrameMetrics_Caps)) &&
-            AtiAdlxx.ADL2_Adapter_FrameMetrics_Caps(_context, _adapterInfo.AdapterIndex, ref supported) == AtiAdlxx.ADLStatus.ADL_OK &&
-            supported == AtiAdlxx.ADL_TRUE &&
-            AtiAdlxx.ADL2_Adapter_FrameMetrics_Start(_context, _adapterInfo.AdapterIndex, 0) == AtiAdlxx.ADLStatus.ADL_OK)
+        if (AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Adapter_FrameMetrics_Caps)))
         {
-            _frameMetricsStarted = true;
-            _fullscreenFps.Value = -1;
-            ActivateSensor(_fullscreenFps);
+            AtiAdlxx.ADLStatus fmCapsStatus = AtiAdlxx.ADL2_Adapter_FrameMetrics_Caps(_context, _adapterInfo.AdapterIndex, ref supported);
+            RecordInit($"ADL2_Adapter_FrameMetrics_Caps={fmCapsStatus}(supported={supported})");
+            if (fmCapsStatus == AtiAdlxx.ADLStatus.ADL_OK && supported == AtiAdlxx.ADL_TRUE)
+            {
+                AtiAdlxx.ADLStatus fmStartStatus = AtiAdlxx.ADL2_Adapter_FrameMetrics_Start(_context, _adapterInfo.AdapterIndex, 0);
+                RecordInit($"ADL2_Adapter_FrameMetrics_Start={fmStartStatus}");
+                if (fmStartStatus == AtiAdlxx.ADLStatus.ADL_OK)
+                {
+                    _frameMetricsStarted = true;
+                    _fullscreenFps.Value = -1;
+                    ActivateSensor(_fullscreenFps);
+                }
+            }
+        }
+        else
+        {
+            RecordInit("ADL2_Adapter_FrameMetrics_Caps=missing");
         }
 
-        if (AtiAdlxx.UsePmLogForFamily(_adlGcnInfo.ASICFamilyId) &&
-            AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Adapter_PMLog_Support_Get)) &&
-            AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Device_PMLog_Device_Create)) &&
-            AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Adapter_PMLog_Start)))
+        if (!AtiAdlxx.UsePmLogForFamily(_adlGcnInfo.ASICFamilyId))
         {
-            AtiAdlxx.ADLPMLogStartInput _adlPMLogStartInput = new();
-            _adlPMLogSupportInfo = new();
-            _adlPMLogStartOutput = new AtiAdlxx.ADLPMLogStartOutput();
-            _adlPMLogStartInput.usSensors = new ushort[AtiAdlxx.ADL_PMLOG_MAX_SENSORS];
-
-            if (_device == 0 &&
-                AtiAdlxx.ADLStatus.ADL_OK == AtiAdlxx.ADL2_Device_PMLog_Device_Create(_context, _adapterInfo.AdapterIndex, ref _device) &&
-                AtiAdlxx.ADLStatus.ADL_OK == AtiAdlxx.ADL2_Adapter_PMLog_Support_Get(_context, _adapterInfo.AdapterIndex, ref _adlPMLogSupportInfo))
+            RecordInit($"PMLog=skipped(family={_adlGcnInfo.ASICFamilyId})");
+        }
+        else
+        {
+            bool hasSupport = AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Adapter_PMLog_Support_Get));
+            bool hasCreate = AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Device_PMLog_Device_Create));
+            bool hasStart = AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Adapter_PMLog_Start));
+            if (!hasSupport || !hasCreate || !hasStart)
             {
-                int i = 0;
-                while (_adlPMLogSupportInfo.usSensors[i] != (ushort)AtiAdlxx.ADLPMLogSensors.ADL_SENSOR_MAXTYPES)
-                {
-                    _adlPMLogStartInput.usSensors[i] = _adlPMLogSupportInfo.usSensors[i];
-                    i++;
-                }
+                RecordInit($"PMLog=missing(support={hasSupport},create={hasCreate},start={hasStart})");
+            }
+            else
+            {
+                AtiAdlxx.ADLPMLogStartInput _adlPMLogStartInput = new();
+                _adlPMLogSupportInfo = new();
+                _adlPMLogStartOutput = new AtiAdlxx.ADLPMLogStartOutput();
+                _adlPMLogStartInput.usSensors = new ushort[AtiAdlxx.ADL_PMLOG_MAX_SENSORS];
 
-                _adlPMLogStartInput.usSensors[i] = (ushort)AtiAdlxx.ADLPMLogSensors.ADL_SENSOR_MAXTYPES;
-                _adlPMLogStartInput.ulSampleRate = _pmLogSampleRate;
-
-                if (AtiAdlxx.ADL2_Adapter_PMLog_Start(_context,
-                                                      adapterInfo.AdapterIndex,
-                                                      ref _adlPMLogStartInput,
-                                                      ref _adlPMLogStartOutput,
-                                                      _device) == AtiAdlxx.ADLStatus.ADL_OK)
+                if (_device == 0)
                 {
-                    _pmLogStarted = true;
+                    AtiAdlxx.ADLStatus createStatus = AtiAdlxx.ADL2_Device_PMLog_Device_Create(_context, _adapterInfo.AdapterIndex, ref _device);
+                    RecordInit($"ADL2_Device_PMLog_Device_Create={createStatus}(dev={_device})");
+                    if (createStatus == AtiAdlxx.ADLStatus.ADL_OK)
+                    {
+                        AtiAdlxx.ADLStatus supportStatus = AtiAdlxx.ADL2_Adapter_PMLog_Support_Get(_context, _adapterInfo.AdapterIndex, ref _adlPMLogSupportInfo);
+                        if (supportStatus == AtiAdlxx.ADLStatus.ADL_OK)
+                        {
+                            int i = 0;
+                            while (_adlPMLogSupportInfo.usSensors[i] != (ushort)AtiAdlxx.ADLPMLogSensors.ADL_SENSOR_MAXTYPES)
+                            {
+                                _adlPMLogStartInput.usSensors[i] = _adlPMLogSupportInfo.usSensors[i];
+                                i++;
+                            }
+
+                            RecordInit($"ADL2_Adapter_PMLog_Support_Get={supportStatus}(sensors={i})");
+
+                            _adlPMLogStartInput.usSensors[i] = (ushort)AtiAdlxx.ADLPMLogSensors.ADL_SENSOR_MAXTYPES;
+                            _adlPMLogStartInput.ulSampleRate = _pmLogSampleRate;
+
+                            AtiAdlxx.ADLStatus startStatus = AtiAdlxx.ADL2_Adapter_PMLog_Start(_context,
+                                                                                                adapterInfo.AdapterIndex,
+                                                                                                ref _adlPMLogStartInput,
+                                                                                                ref _adlPMLogStartOutput,
+                                                                                                _device);
+                            RecordInit($"ADL2_Adapter_PMLog_Start={startStatus}(addr=0x{_adlPMLogStartOutput.pLoggingAddress.ToInt64():X})");
+                            if (startStatus == AtiAdlxx.ADLStatus.ADL_OK)
+                            {
+                                _pmLogStarted = true;
+                            }
+                        }
+                        else
+                        {
+                            RecordInit($"ADL2_Adapter_PMLog_Support_Get={supportStatus}");
+                        }
+                    }
                 }
             }
         }
 
-        if (AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Overdrive_Caps)) &&
-            AtiAdlxx.ADL2_Overdrive_Caps(_context, _adapterInfo.AdapterIndex, ref supported, ref enabled, ref version) == AtiAdlxx.ADLStatus.ADL_OK)
+        bool odCapsOk = false;
+        if (AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Overdrive_Caps)))
         {
-            _overdriveApiSupported = supported == AtiAdlxx.ADL_TRUE;
-            _currentOverdriveApiLevel = version;
+            AtiAdlxx.ADLStatus odCapsStatus = AtiAdlxx.ADL2_Overdrive_Caps(_context, _adapterInfo.AdapterIndex, ref supported, ref enabled, ref version);
+            RecordInit($"ADL2_Overdrive_Caps={odCapsStatus}(supported={supported},enabled={enabled},version={version})");
+            if (odCapsStatus == AtiAdlxx.ADLStatus.ADL_OK)
+            {
+                odCapsOk = true;
+                _overdriveApiSupported = supported == AtiAdlxx.ADL_TRUE;
+                _currentOverdriveApiLevel = version;
+            }
         }
         else
+        {
+            RecordInit("ADL2_Overdrive_Caps=missing");
+        }
+
+        if (!odCapsOk)
         {
             if (AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Overdrive6_Capabilities_Get)))
             {
                 AtiAdlxx.ADLOD6Capabilities capabilities = new();
-                if (AtiAdlxx.ADL2_Overdrive6_Capabilities_Get(_context, _adapterInfo.AdapterIndex, ref capabilities) == AtiAdlxx.ADLStatus.ADL_OK && capabilities.iCapabilities > 0)
+                AtiAdlxx.ADLStatus od6Status = AtiAdlxx.ADL2_Overdrive6_Capabilities_Get(_context, _adapterInfo.AdapterIndex, ref capabilities);
+                RecordInit($"ADL2_Overdrive6_Capabilities_Get={od6Status}(caps=0x{capabilities.iCapabilities:X})");
+                if (od6Status == AtiAdlxx.ADLStatus.ADL_OK && capabilities.iCapabilities > 0)
                 {
                     _overdriveApiSupported = true;
                     _currentOverdriveApiLevel = 6;
                 }
             }
+            else
+            {
+                RecordInit("ADL2_Overdrive6_Capabilities_Get=missing");
+            }
 
             if (!_overdriveApiSupported)
             {
-                if (AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Overdrive5_ODParameters_Get)) &&
-                    AtiAdlxx.ADL2_Overdrive5_ODParameters_Get(_context, _adapterInfo.AdapterIndex, out AtiAdlxx.ADLODParameters p) == AtiAdlxx.ADLStatus.ADL_OK &&
-                    p.iActivityReportingSupported > 0)
+                if (AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Overdrive5_ODParameters_Get)))
                 {
-                    _overdriveApiSupported = true;
-                    _currentOverdriveApiLevel = 5;
+                    AtiAdlxx.ADLStatus od5Status = AtiAdlxx.ADL2_Overdrive5_ODParameters_Get(_context, _adapterInfo.AdapterIndex, out AtiAdlxx.ADLODParameters p);
+                    RecordInit($"ADL2_Overdrive5_ODParameters_Get={od5Status}(activity={p.iActivityReportingSupported})");
+                    if (od5Status == AtiAdlxx.ADLStatus.ADL_OK && p.iActivityReportingSupported > 0)
+                    {
+                        _overdriveApiSupported = true;
+                        _currentOverdriveApiLevel = 5;
+                    }
+                    else
+                    {
+                        _currentOverdriveApiLevel = -1;
+                    }
                 }
                 else
                 {
+                    RecordInit("ADL2_Overdrive5_ODParameters_Get=missing");
                     _currentOverdriveApiLevel = -1;
                 }
             }
         }
 
         AtiAdlxx.ADLFanSpeedInfo fanSpeedInfo = new();
-        if (AtiAdlxx.ADL2_Overdrive5_FanSpeedInfo_Get(_context, _adapterInfo.AdapterIndex, 0, ref fanSpeedInfo) != AtiAdlxx.ADLStatus.ADL_OK)
+        AtiAdlxx.ADLStatus fanInfoStatus = AtiAdlxx.ADL2_Overdrive5_FanSpeedInfo_Get(_context, _adapterInfo.AdapterIndex, 0, ref fanSpeedInfo);
+        RecordInit($"ADL2_Overdrive5_FanSpeedInfo_Get={fanInfoStatus}");
+        if (fanInfoStatus != AtiAdlxx.ADLStatus.ADL_OK)
         {
             fanSpeedInfo.iMaxPercent = 100;
             fanSpeedInfo.iMinPercent = 0;
@@ -256,7 +337,23 @@ internal sealed class AmdGpu : GenericGpu
         _controlSensor.Control = _fanControl;
 
         Update();
+        _initDiagnostics = string.Join("; ", _initCalls);
+        _initCalls = null;
     }
+
+    public int AdapterIndex => _adapterInfo.AdapterIndex;
+
+    public int AsicFamilyId => _adlGcnInfo.ASICFamilyId;
+
+    public int OverdriveApiLevel => _currentOverdriveApiLevel;
+
+    public bool OverdriveApiSupported => _overdriveApiSupported;
+
+    public bool PmLogStarted => _pmLogStarted;
+
+    public string InitDiagnostics => _initDiagnostics;
+
+    private void RecordInit(string entry) => _initCalls?.Add(entry);
 
     public int BusNumber { get; }
 
@@ -340,12 +437,24 @@ internal sealed class AmdGpu : GenericGpu
         }
 
         int vramUsed = 0;
-        if (AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Adapter_DedicatedVRAMUsage_Get)) &&
-            AtiAdlxx.ADL2_Adapter_DedicatedVRAMUsage_Get(_context, _adapterInfo.AdapterIndex, out vramUsed) == AtiAdlxx.ADLStatus.ADL_OK)
+        if (AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Adapter_DedicatedVRAMUsage_Get)))
         {
-            //ADL reports VRAM usage in megabytes, convert to bytes for the sensor.
-            _memoryUsed.Value = vramUsed * 1024f * 1024f;
-            ActivateSensor(_memoryUsed);
+            AtiAdlxx.ADLStatus vramStatus = AtiAdlxx.ADL2_Adapter_DedicatedVRAMUsage_Get(_context, _adapterInfo.AdapterIndex, out vramUsed);
+            if (_initCalls != null)
+            {
+                _initCalls.Add($"ADL2_Adapter_DedicatedVRAMUsage_Get={vramStatus}");
+            }
+
+            if (vramStatus == AtiAdlxx.ADLStatus.ADL_OK)
+            {
+                //ADL reports VRAM usage in megabytes, convert to bytes for the sensor.
+                _memoryUsed.Value = vramUsed * 1024f * 1024f;
+                ActivateSensor(_memoryUsed);
+            }
+        }
+        else if (_initCalls != null)
+        {
+            _initCalls.Add("ADL2_Adapter_DedicatedVRAMUsage_Get=missing");
         }
 
         if (_memoryTotal.Value > 0)
@@ -357,7 +466,13 @@ internal sealed class AmdGpu : GenericGpu
         if (_frameMetricsStarted)
         {
             float framesPerSecond = 0;
-            if (AtiAdlxx.ADL2_Adapter_FrameMetrics_Get(_context, _adapterInfo.AdapterIndex, 0, ref framesPerSecond) == AtiAdlxx.ADLStatus.ADL_OK)
+            AtiAdlxx.ADLStatus fmGetStatus = AtiAdlxx.ADL2_Adapter_FrameMetrics_Get(_context, _adapterInfo.AdapterIndex, 0, ref framesPerSecond);
+            if (_initCalls != null)
+            {
+                _initCalls.Add($"ADL2_Adapter_FrameMetrics_Get={fmGetStatus}");
+            }
+
+            if (fmGetStatus == AtiAdlxx.ADLStatus.ADL_OK)
             {
                 _fullscreenFps.Value = framesPerSecond;
             }
@@ -394,16 +509,62 @@ internal sealed class AmdGpu : GenericGpu
         {
             _overdrive8LogExists = false;
             AtiAdlxx.ADLPMLogDataOutput logDataOutput = new();
-            if (AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_New_QueryPMLogData_Get)) &&
-                AtiAdlxx.ADL2_New_QueryPMLogData_Get(_context, _adapterInfo.AdapterIndex, ref logDataOutput) == AtiAdlxx.ADLStatus.ADL_OK)
+            if (AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_New_QueryPMLogData_Get)))
             {
-                _overdrive8LogExists = true;
+                AtiAdlxx.ADLStatus queryStatus = AtiAdlxx.ADL2_New_QueryPMLogData_Get(_context, _adapterInfo.AdapterIndex, ref logDataOutput);
+                if (queryStatus == AtiAdlxx.ADLStatus.ADL_OK)
+                {
+                    _overdrive8LogExists = true;
+                }
+
+                if (_initCalls != null)
+                {
+                    if (_overdrive8LogExists && logDataOutput.sensors != null)
+                    {
+                        int supportedCount = 0;
+                        for (int s = 0; s < logDataOutput.sensors.Length; s++)
+                        {
+                            if (logDataOutput.sensors[s].supported != 0)
+                                supportedCount++;
+                        }
+
+                        _initCalls.Add($"ADL2_New_QueryPMLogData_Get={queryStatus}(supported={supportedCount})");
+                    }
+                    else
+                    {
+                        _initCalls.Add($"ADL2_New_QueryPMLogData_Get={queryStatus}");
+                    }
+                }
+            }
+            else if (_initCalls != null)
+            {
+                _initCalls.Add("ADL2_New_QueryPMLogData_Get=missing");
             }
 
             AtiAdlxx.ADLPMLogData adlPMLogData = new();
             if (_pmLogStarted)
             {
                 adlPMLogData = Marshal.PtrToStructure<AtiAdlxx.ADLPMLogData>(_adlPMLogStartOutput.pLoggingAddress);
+                if (_initCalls != null)
+                {
+                    DateTime now = new(DateTime.Now.Ticks, DateTimeKind.Unspecified);
+                    bool tsValid = adlPMLogData.ulLastUpdated != 0 &&
+                                   adlPMLogData.ulActiveSampleRate <= 86400000 &&
+                                   now.AddHours(48).ToFileTime() >= (long)adlPMLogData.ulLastUpdated &&
+                                   now.AddHours(-48).ToFileTime() <= (long)adlPMLogData.ulLastUpdated;
+                    int entries = 0;
+                    if (adlPMLogData.ulValues != null)
+                    {
+                        for (int k = 0; k < adlPMLogData.ulValues.Length - 1; k += 2)
+                        {
+                            if (adlPMLogData.ulValues[k] == (ushort)AtiAdlxx.ADLPMLogSensors.ADL_SENSOR_MAXTYPES)
+                                break;
+                            entries++;
+                        }
+                    }
+
+                    _initCalls.Add($"PMLogData(rate={adlPMLogData.ulActiveSampleRate},lastUpdated={adlPMLogData.ulLastUpdated},tsValid={tsValid},entries={entries})");
+                }
             }
 
             GetAdlSensor(adlPMLogData, logDataOutput, AtiAdlxx.ADLPMLogSensors.ADL_PMLOG_CLK_GFXCLK, _coreClock, reset: false);
@@ -540,7 +701,13 @@ internal sealed class AmdGpu : GenericGpu
     private void GetOD5CurrentActivity()
     {
         AtiAdlxx.ADLPMActivity adlpmActivity = new();
-        if (AtiAdlxx.ADL2_Overdrive5_CurrentActivity_Get(_context, _adapterInfo.AdapterIndex, ref adlpmActivity) == AtiAdlxx.ADLStatus.ADL_OK)
+        AtiAdlxx.ADLStatus status = AtiAdlxx.ADL2_Overdrive5_CurrentActivity_Get(_context, _adapterInfo.AdapterIndex, ref adlpmActivity);
+        if (_initCalls != null)
+        {
+            _initCalls.Add($"ADL2_Overdrive5_CurrentActivity_Get={status}");
+        }
+
+        if (status == AtiAdlxx.ADLStatus.ADL_OK)
         {
             if (adlpmActivity.iEngineClock > 0)
             {
@@ -587,7 +754,14 @@ internal sealed class AmdGpu : GenericGpu
     private void GetOD5FanSpeed(int speedType, Sensor sensor)
     {
         AtiAdlxx.ADLFanSpeedValue fanSpeedValue = new() { iSpeedType = speedType };
-        if (AtiAdlxx.ADL2_Overdrive5_FanSpeed_Get(_context, _adapterInfo.AdapterIndex, 0, ref fanSpeedValue) == AtiAdlxx.ADLStatus.ADL_OK)
+        AtiAdlxx.ADLStatus status = AtiAdlxx.ADL2_Overdrive5_FanSpeed_Get(_context, _adapterInfo.AdapterIndex, 0, ref fanSpeedValue);
+        if (_initCalls != null)
+        {
+            string label = speedType == AtiAdlxx.ADL_DL_FANCTRL_SPEED_TYPE_RPM ? "RPM" : "PCT";
+            _initCalls.Add($"ADL2_Overdrive5_FanSpeed_Get({label})={status}");
+        }
+
+        if (status == AtiAdlxx.ADLStatus.ADL_OK)
         {
             sensor.Value = fanSpeedValue.iFanSpeed;
             ActivateSensor(sensor);
@@ -601,7 +775,15 @@ internal sealed class AmdGpu : GenericGpu
     private void GetOD5Temperature(Sensor temperatureCore)
     {
         AtiAdlxx.ADLTemperature temperature = new();
-        if (AtiAdlxx.ADL2_Overdrive5_Temperature_Get(_context, _adapterInfo.AdapterIndex, 0, ref temperature) == AtiAdlxx.ADLStatus.ADL_OK)
+        AtiAdlxx.ADLStatus status = AtiAdlxx.ADL2_Overdrive5_Temperature_Get(_context, _adapterInfo.AdapterIndex, 0, ref temperature);
+        if (_initCalls != null)
+        {
+            _initCalls.Add(status == AtiAdlxx.ADLStatus.ADL_OK
+                ? $"ADL2_Overdrive5_Temperature_Get={status}({(0.001f * temperature.iTemperature).ToString("F1", CultureInfo.InvariantCulture)}C)"
+                : $"ADL2_Overdrive5_Temperature_Get={status}");
+        }
+
+        if (status == AtiAdlxx.ADLStatus.ADL_OK)
         {
             temperatureCore.Value = 0.001f * temperature.iTemperature;
             ActivateSensor(temperatureCore);
@@ -629,9 +811,16 @@ internal sealed class AmdGpu : GenericGpu
         minTemperature = (int)(minTemperature / scale);
 
         int temperature = 0;
-        if (AtiAdlxx.ADL2_OverdriveN_Temperature_Get(_context, _adapterInfo.AdapterIndex, type, ref temperature) == AtiAdlxx.ADLStatus.ADL_OK &&
-            temperature >= minTemperature &&
-            temperature <= maxTemperature)
+        AtiAdlxx.ADLStatus status = AtiAdlxx.ADL2_OverdriveN_Temperature_Get(_context, _adapterInfo.AdapterIndex, type, ref temperature);
+        bool inRange = status == AtiAdlxx.ADLStatus.ADL_OK && temperature >= minTemperature && temperature <= maxTemperature;
+        if (_initCalls != null)
+        {
+            _initCalls.Add(status == AtiAdlxx.ADLStatus.ADL_OK
+                ? $"ADL2_OverdriveN_Temperature_Get({type})={status}(raw={temperature},inRange={inRange})"
+                : $"ADL2_OverdriveN_Temperature_Get({type})={status}");
+        }
+
+        if (inRange)
         {
             sensor.Value = (float)(scale * temperature);
             ActivateSensor(sensor);
@@ -650,7 +839,13 @@ internal sealed class AmdGpu : GenericGpu
     private void GetOD6Power(AtiAdlxx.ADLODNCurrentPowerType type, Sensor sensor)
     {
         int powerOf8 = 0;
-        if (AtiAdlxx.ADL2_Overdrive6_CurrentPower_Get(_context, _adapterInfo.AdapterIndex, type, ref powerOf8) == AtiAdlxx.ADLStatus.ADL_OK)
+        AtiAdlxx.ADLStatus status = AtiAdlxx.ADL2_Overdrive6_CurrentPower_Get(_context, _adapterInfo.AdapterIndex, type, ref powerOf8);
+        if (_initCalls != null)
+        {
+            _initCalls.Add($"ADL2_Overdrive6_CurrentPower_Get({type})={status}");
+        }
+
+        if (status == AtiAdlxx.ADLStatus.ADL_OK)
         {
             sensor.Value = powerOf8 >> 8;
             ActivateSensor(sensor);
