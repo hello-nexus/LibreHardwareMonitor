@@ -44,7 +44,6 @@ internal class AmdGpuGroup : IGroup
                 if (numberOfAdapters > 0)
                 {
                     List<AmdGpu> potentialHardware = new();
-                    List<AmdFallbackCandidate> fallbackCandidates = new();
                     List<AmdAdapterRecord> adapterRecords = new();
                     List<AmdSlotChoice> slotChoices = new();
 
@@ -165,15 +164,7 @@ internal class AmdGpuGroup : IGroup
                                 }
                                 else
                                 {
-                                    AmdGpu gpu = new AmdGpu(_context, adapterInfo[i], gcnInfo, settings, groupDiag);
-                                    int order = potentialHardware.Count;
-                                    potentialHardware.Add(gpu);
-                                    fallbackCandidates.Add(new AmdFallbackCandidate(
-                                        order,
-                                        gpu.BusNumber,
-                                        gpu.DeviceNumber,
-                                        activeStatus == AtiAdlxx.ADLStatus.ADL_OK && isActive == 1,
-                                        gpu.Sensors.Length));
+                                    potentialHardware.Add(new AmdGpu(_context, adapterInfo[i], gcnInfo, settings, groupDiag));
                                 }
                             }
 
@@ -181,13 +172,13 @@ internal class AmdGpuGroup : IGroup
                         }
                     }
 
-                    foreach (AmdFallbackSelection selection in AmdAdapterSelector.SelectFallback(fallbackCandidates))
+                    foreach (IGrouping<string, AmdGpu> amdGpus in potentialHardware.GroupBy(x => $"{x.BusNumber}-{x.DeviceNumber}"))
                     {
-                        AmdGpu amdGpu = potentialHardware[selection.OriginalOrder];
-                        if (!IsAlreadyAdded(amdGpu.BusNumber, amdGpu.DeviceNumber))
+                        AmdGpu amdGpu = amdGpus.OrderByDescending(x => x.Sensors.Length).FirstOrDefault();
+                        if (amdGpu != null && !IsAlreadyAdded(amdGpu.BusNumber, amdGpu.DeviceNumber))
                         {
                             _hardware.Add(amdGpu);
-                            slotChoices.Add(new AmdSlotChoice(amdGpu.BusNumber, amdGpu.DeviceNumber, amdGpu.AdapterIndex, selection.Reason));
+                            slotChoices.Add(new AmdSlotChoice(amdGpu.BusNumber, amdGpu.DeviceNumber, amdGpu.AdapterIndex, AmdAdapterSelectionReason.Fallback));
                         }
                     }
 

@@ -5,7 +5,6 @@
 
 using System.Collections.Generic;
 using System.Globalization;
-using System.Linq;
 using System.Text;
 
 namespace LibreHardwareMonitor.Hardware.Gpu;
@@ -13,42 +12,7 @@ namespace LibreHardwareMonitor.Hardware.Gpu;
 internal enum AmdAdapterSelectionReason
 {
     PmLog,
-    FallbackActive,
-    FallbackLegacy
-}
-
-internal readonly struct AmdFallbackCandidate
-{
-    public AmdFallbackCandidate(int originalOrder, int busNumber, int deviceNumber, bool isActive, int sensorCount)
-    {
-        OriginalOrder = originalOrder;
-        BusNumber = busNumber;
-        DeviceNumber = deviceNumber;
-        IsActive = isActive;
-        SensorCount = sensorCount;
-    }
-
-    public int OriginalOrder { get; }
-    public int BusNumber { get; }
-    public int DeviceNumber { get; }
-    public bool IsActive { get; }
-    public int SensorCount { get; }
-}
-
-internal readonly struct AmdFallbackSelection
-{
-    public AmdFallbackSelection(int originalOrder, int busNumber, int deviceNumber, AmdAdapterSelectionReason reason)
-    {
-        OriginalOrder = originalOrder;
-        BusNumber = busNumber;
-        DeviceNumber = deviceNumber;
-        Reason = reason;
-    }
-
-    public int OriginalOrder { get; }
-    public int BusNumber { get; }
-    public int DeviceNumber { get; }
-    public AmdAdapterSelectionReason Reason { get; }
+    Fallback
 }
 
 internal readonly struct AmdAdapterRecord
@@ -119,54 +83,10 @@ internal readonly struct AmdSlotChoice
 
 internal static class AmdAdapterSelector
 {
-    /// <summary>
-    /// Picks one fallback AMD GPU per BusNumber-DeviceNumber slot.
-    /// Prefers candidates whose ADL2_Adapter_Active_Get returned ADL_OK with isActive == 1;
-    /// within the chosen pool, keeps highest SensorCount with OriginalOrder breaking ties.
-    /// </summary>
-    public static IReadOnlyList<AmdFallbackSelection> SelectFallback(IReadOnlyList<AmdFallbackCandidate> candidates)
-    {
-        List<AmdFallbackSelection> selections = new();
-        if (candidates == null || candidates.Count == 0)
-        {
-            return selections;
-        }
-
-        foreach (IGrouping<string, AmdFallbackCandidate> group in candidates.GroupBy(
-                     c => c.BusNumber.ToString(CultureInfo.InvariantCulture) + "-" + c.DeviceNumber.ToString(CultureInfo.InvariantCulture)))
-        {
-            List<AmdFallbackCandidate> active = group.Where(c => c.IsActive).ToList();
-            AmdAdapterSelectionReason reason;
-            AmdFallbackCandidate chosen;
-
-            if (active.Count > 0)
-            {
-                chosen = active
-                    .OrderByDescending(c => c.SensorCount)
-                    .ThenBy(c => c.OriginalOrder)
-                    .First();
-                reason = AmdAdapterSelectionReason.FallbackActive;
-            }
-            else
-            {
-                chosen = group
-                    .OrderByDescending(c => c.SensorCount)
-                    .ThenBy(c => c.OriginalOrder)
-                    .First();
-                reason = AmdAdapterSelectionReason.FallbackLegacy;
-            }
-
-            selections.Add(new AmdFallbackSelection(chosen.OriginalOrder, chosen.BusNumber, chosen.DeviceNumber, reason));
-        }
-
-        return selections;
-    }
-
     public static string FormatReason(AmdAdapterSelectionReason reason) => reason switch
     {
         AmdAdapterSelectionReason.PmLog => "pmlog",
-        AmdAdapterSelectionReason.FallbackActive => "fallback-active",
-        AmdAdapterSelectionReason.FallbackLegacy => "fallback-legacy",
+        AmdAdapterSelectionReason.Fallback => "fallback",
         _ => "unknown"
     };
 
