@@ -25,4 +25,7 @@ public interface IAmdGpuDiagnostics
 
     /// <summary>Semicolon-separated record of each ADL call made during construction and initial update, with its return code or result.</summary>
     string InitDiagnostics { get; }
+
+    /// <summary>Summary of all ADL adapters enumerated by AmdGpuGroup and the chosen adapter per bus/device slot.</summary>
+    string AdapterListDiagnostics { get; }
 }

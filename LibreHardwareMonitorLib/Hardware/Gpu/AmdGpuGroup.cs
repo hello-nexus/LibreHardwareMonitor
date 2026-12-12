@@ -44,6 +44,9 @@ internal class AmdGpuGroup : IGroup
                 if (numberOfAdapters > 0)
                 {
                     List<AmdGpu> potentialHardware = new();
+                    List<AmdFallbackCandidate> fallbackCandidates = new();
+                    List<AmdAdapterRecord> adapterRecords = new();
+                    List<AmdSlotChoice> slotChoices = new();
 
                     AtiAdlxx.ADLAdapterInfo[] adapterInfo = new AtiAdlxx.ADLAdapterInfo[numberOfAdapters];
                     if (AtiAdlxx.ADL2_Adapter_AdapterInfo_Get(ref _context, adapterInfo) == AtiAdlxx.ADLStatus.ADL_OK)
@@ -105,19 +108,27 @@ internal class AmdGpuGroup : IGroup
                             _report.AppendLine("Family: " + gcnInfo.ASICFamilyId);
 
                             int sensorsSupported = 0;
+                            string pmLogCreateStatus = "skipped";
+                            string pmLogSupportStatus = "skipped";
                             if (AtiAdlxx.UsePmLogForFamily(gcnInfo.ASICFamilyId) &&
                                 AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Adapter_PMLog_Support_Get)) &&
                                 AtiAdlxx.ADL_Method_Exists(nameof(AtiAdlxx.ADL2_Device_PMLog_Device_Create)))
                             {
-                                if (AtiAdlxx.ADLStatus.ADL_OK == AtiAdlxx.ADL2_Device_PMLog_Device_Create(_context, adapterInfo[i].AdapterIndex, ref device) &&
-                                    AtiAdlxx.ADLStatus.ADL_OK == AtiAdlxx.ADL2_Adapter_PMLog_Support_Get(_context, adapterInfo[i].AdapterIndex, ref pmLogSupportInfo))
+                                AtiAdlxx.ADLStatus createStatus = AtiAdlxx.ADL2_Device_PMLog_Device_Create(_context, adapterInfo[i].AdapterIndex, ref device);
+                                pmLogCreateStatus = createStatus.ToString();
+                                if (createStatus == AtiAdlxx.ADLStatus.ADL_OK)
                                 {
-                                    int k = 0;
-                                    while (pmLogSupportInfo.usSensors[k] != (ushort)AtiAdlxx.ADLPMLogSensors.ADL_SENSOR_MAXTYPES)
+                                    AtiAdlxx.ADLStatus supportStatus = AtiAdlxx.ADL2_Adapter_PMLog_Support_Get(_context, adapterInfo[i].AdapterIndex, ref pmLogSupportInfo);
+                                    pmLogSupportStatus = supportStatus.ToString();
+                                    if (supportStatus == AtiAdlxx.ADLStatus.ADL_OK)
                                     {
-                                        k++;
+                                        int k = 0;
+                                        while (pmLogSupportInfo.usSensors[k] != (ushort)AtiAdlxx.ADLPMLogSensors.ADL_SENSOR_MAXTYPES)
+                                        {
+                                            k++;
+                                        }
+                                        sensorsSupported = k;
                                     }
-                                    sensorsSupported = k;
                                 }
                                 _report.AppendLine("Sensors Supported: " + sensorsSupported);
 
@@ -127,16 +138,42 @@ internal class AmdGpuGroup : IGroup
                                 }
                             }
 
+                            adapterRecords.Add(new AmdAdapterRecord(
+                                i,
+                                adapterInfo[i].AdapterIndex,
+                                adapterInfo[i].BusNumber,
+                                adapterInfo[i].DeviceNumber,
+                                adapterInfo[i].FunctionNumber,
+                                activeStatus.ToString(),
+                                isActive,
+                                !string.IsNullOrEmpty(adapterInfo[i].UDID),
+                                adapterInfo[i].Present,
+                                adapterId,
+                                gcnInfo.ASICFamilyId,
+                                pmLogCreateStatus,
+                                pmLogSupportStatus,
+                                sensorsSupported));
+
                             if (!string.IsNullOrEmpty(adapterInfo[i].UDID) && adapterInfo[i].VendorID == AtiAdlxx.ATI_VENDOR_ID &&
                                 !IsAlreadyAdded(adapterInfo[i].BusNumber, adapterInfo[i].DeviceNumber))
                             {
                                 if (sensorsSupported > 0)
                                 {
-                                    _hardware.Add(new AmdGpu(_context, adapterInfo[i], gcnInfo, settings, groupDiag));
+                                    AmdGpu gpu = new AmdGpu(_context, adapterInfo[i], gcnInfo, settings, groupDiag);
+                                    _hardware.Add(gpu);
+                                    slotChoices.Add(new AmdSlotChoice(gpu.BusNumber, gpu.DeviceNumber, gpu.AdapterIndex, AmdAdapterSelectionReason.PmLog));
                                 }
                                 else
                                 {
-                                    potentialHardware.Add(new AmdGpu(_context, adapterInfo[i], gcnInfo, settings, groupDiag));
+                                    AmdGpu gpu = new AmdGpu(_context, adapterInfo[i], gcnInfo, settings, groupDiag);
+                                    int order = potentialHardware.Count;
+                                    potentialHardware.Add(gpu);
+                                    fallbackCandidates.Add(new AmdFallbackCandidate(
+                                        order,
+                                        gpu.BusNumber,
+                                        gpu.DeviceNumber,
+                                        activeStatus == AtiAdlxx.ADLStatus.ADL_OK && isActive == 1,
+                                        gpu.Sensors.Length));
                                 }
                             }
 
@@ -144,11 +181,23 @@ internal class AmdGpuGroup : IGroup
                         }
                     }
 
-                    foreach (IGrouping<string, AmdGpu> amdGpus in potentialHardware.GroupBy(x => $"{x.BusNumber}-{x.DeviceNumber}"))
+                    foreach (AmdFallbackSelection selection in AmdAdapterSelector.SelectFallback(fallbackCandidates))
                     {
-                        AmdGpu amdGpu = amdGpus.OrderByDescending(x => x.Sensors.Length).FirstOrDefault();
-                        if (amdGpu != null && !IsAlreadyAdded(amdGpu.BusNumber, amdGpu.DeviceNumber))
+                        AmdGpu amdGpu = potentialHardware[selection.OriginalOrder];
+                        if (!IsAlreadyAdded(amdGpu.BusNumber, amdGpu.DeviceNumber))
+                        {
                             _hardware.Add(amdGpu);
+                            slotChoices.Add(new AmdSlotChoice(amdGpu.BusNumber, amdGpu.DeviceNumber, amdGpu.AdapterIndex, selection.Reason));
+                        }
+                    }
+
+                    if (_hardware.Count > 0)
+                    {
+                        string adapterListDiag = AmdAdapterSelector.FormatAdapterList(adapterRecords, slotChoices);
+                        foreach (AmdGpu gpu in _hardware)
+                        {
+                            gpu.AdapterListDiagnostics = adapterListDiag;
+                        }
                     }
                 }
             }

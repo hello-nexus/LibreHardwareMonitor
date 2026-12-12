@@ -353,6 +353,8 @@ internal sealed class AmdGpu : GenericGpu, IAmdGpuDiagnostics
 
     public string InitDiagnostics => _initDiagnostics;
 
+    public string AdapterListDiagnostics { get; internal set; }
+
     private void RecordInit(string entry) => _initCalls?.Add(entry);
 
     public int BusNumber { get; }
