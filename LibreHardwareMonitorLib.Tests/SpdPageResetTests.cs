@@ -138,6 +138,23 @@ public class SpdPageResetTests
         Assert.True(capacity.Value > 0);
     }
 
+    [Fact]
+    public void Ddr4_exception_after_page_1_part_number_still_restores_page_0()
+    {
+        var bus = FakeSmbus.CreateDdr4(Slot0Address);
+        var detector = new SPDDetector(bus, Slot0Address);
+        Assert.NotNull(detector.Accessor);
+
+        // Throw during ModulePartNumber (bytes 329..347) after ChangePage switched DDR4 to page 1.
+        bus.ThrowOnEepromOffset = 330;
+
+        Assert.Throws<InvalidOperationException>(() =>
+            MemoryGroup.CreateDimmMemory(bus, Slot0Address, detector.Accessor, new NullSettings()));
+
+        Assert.Contains((byte)1, bus.VisitedPages);
+        Assert.Equal(0, bus.CurrentPage);
+    }
+
     private sealed class NullSettings : ISettings
     {
         public bool Contains(string name) => false;
@@ -347,6 +364,9 @@ public class SpdPageResetTests
             int offset = (CurrentPage << 8) | command;
             if (size == I2CConstants.I2C_SMBUS_BYTE_DATA && read_write == I2CConstants.I2C_SMBUS_READ)
             {
+                if (ThrowOnEepromOffset == offset)
+                    throw new InvalidOperationException($"Simulated SMBus read failure at offset {offset}");
+
                 data.ByteData = _eeprom[offset];
                 return 0;
             }
@@ -355,7 +375,12 @@ public class SpdPageResetTests
             {
                 byte len = data[0];
                 for (int i = 0; i < len; i++)
+                {
+                    if (ThrowOnEepromOffset == offset + i)
+                        throw new InvalidOperationException($"Simulated SMBus block read failure at offset {offset + i}");
+
                     data[i + 1] = _eeprom[offset + i];
+                }
                 return 0;
             }
 

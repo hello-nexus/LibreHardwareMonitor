@@ -200,8 +200,10 @@ internal class MemoryGroup : IGroup, IHardwareChanged
     {
         try
         {
+            //Default value
             string name = $"DIMM #{ram.Index}";
 
+            //Check if we can switch to the correct page
             if (ram.ChangePage(PageData.ModulePartNumber))
                 name = $"{ram.GetModuleManufacturerString()} - {ram.ModulePartNumber()} (#{ram.Index})";
 
@@ -223,17 +225,17 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         }
         catch
         {
-            // Best-effort; DDR5 retry loop below still restores MR11 directly.
         }
 
-        if (ram is not DDR5AccessorBase)
+        if (ram is not DDR5AccessorBase ddr5)
             return;
 
-        RestoreDdr5Page0(bus, address);
+        RestoreDdr5Page0(bus, address, ddr5.WriteRecoveryTime);
     }
 
-    private static void RestoreDdr5Page0(SMBusInterface bus, byte address)
+    private static void RestoreDdr5Page0(SMBusInterface bus, byte address, decimal writeRecoveryTimeMs)
     {
+        TimeSpan recoveryDelay = TimeSpan.FromMilliseconds((double)(writeRecoveryTimeMs > 0m ? writeRecoveryTimeMs : 1m));
         try
         {
             for (int attempt = 0; attempt < PageResetMaxAttempts; attempt++)
@@ -248,14 +250,14 @@ internal class MemoryGroup : IGroup, IHardwareChanged
 
                 if (status >= 0)
                 {
-                    Thread.Sleep(1);
+                    Thread.Sleep(recoveryDelay);
                     int verify = bus.i2c_smbus_read_byte_data(address, Ddr5VirtualPageRegister);
                     if (verify >= 0 && (verify & Ddr5PageMask) == 0)
                         return;
                 }
                 else
                 {
-                    Thread.Sleep(1);
+                    Thread.Sleep(recoveryDelay);
                 }
             }
         }
