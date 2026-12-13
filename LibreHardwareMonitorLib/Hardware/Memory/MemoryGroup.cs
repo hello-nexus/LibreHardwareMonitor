@@ -106,9 +106,9 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                     return false;
                 }
 
-                if (DetectThermalSensors(out List<SPDAccessor> accessors))
+                if (DetectThermalSensors(out List<DetectedDimm> detected))
                 {
-                    AddDimms(accessors, settings);
+                    AddDimms(detected, settings);
                     return true;
                 }
             }
@@ -142,9 +142,20 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         }, _cancellationTokenSource.Token);
     }
 
-    private static bool DetectThermalSensors(out List<SPDAccessor> accessors)
+    private const byte Ddr5VirtualPageRegister = 11;
+    private const byte Ddr5PageMask = 0x07;
+    private const int PageResetMaxAttempts = 5;
+
+    internal readonly struct DetectedDimm(SMBusInterface bus, byte address, SPDAccessor accessor)
     {
-        accessors = [];
+        public SMBusInterface Bus { get; } = bus;
+        public byte Address { get; } = address;
+        public SPDAccessor Accessor { get; } = accessor;
+    }
+
+    private static bool DetectThermalSensors(out List<DetectedDimm> detected)
+    {
+        detected = [];
 
         bool ramDetected = false;
 
@@ -163,7 +174,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                 if (detector.Accessor != null)
                 {
                     //Add all detected modules
-                    accessors.Add(detector.Accessor);
+                    detected.Add(new DetectedDimm(smbus, i, detector.Accessor));
 
                     ramDetected = true;
                 }
@@ -173,25 +184,84 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         return ramDetected;
     }
 
-    private void AddDimms(List<SPDAccessor> accessors, ISettings settings)
+    private void AddDimms(List<DetectedDimm> detected, ISettings settings)
     {
         List<Hardware> additions = [];
 
-        foreach (SPDAccessor ram in accessors)
-        {
-            //Default value
-            string name = $"DIMM #{ram.Index}";
-
-            //Check if we can switch to the correct page
-            if (ram.ChangePage(PageData.ModulePartNumber))
-                name = $"{ram.GetModuleManufacturerString()} - {ram.ModulePartNumber()} (#{ram.Index})";
-
-            DimmMemory memory = new(ram, name, new Identifier("memory", "dimm", $"{ram.Index}"), settings);
-            additions.Add(memory);
-        }
+        foreach (DetectedDimm dimm in detected)
+            additions.Add(CreateDimmMemory(dimm.Bus, dimm.Address, dimm.Accessor, settings));
 
         _hardware = [.. _hardware, .. additions];
         foreach (Hardware hardware in additions)
             HardwareAdded?.Invoke(hardware);
+    }
+
+    internal static DimmMemory CreateDimmMemory(SMBusInterface bus, byte address, SPDAccessor ram, ISettings settings)
+    {
+        try
+        {
+            string name = $"DIMM #{ram.Index}";
+
+            if (ram.ChangePage(PageData.ModulePartNumber))
+                name = $"{ram.GetModuleManufacturerString()} - {ram.ModulePartNumber()} (#{ram.Index})";
+
+            return new DimmMemory(ram, name, new Identifier("memory", "dimm", $"{ram.Index}"), settings);
+        }
+        finally
+        {
+            RestorePage0(bus, address, ram);
+        }
+    }
+
+    internal static void RestorePage0(SMBusInterface bus, byte address, SPDAccessor ram)
+    {
+        try
+        {
+            // Detection reads switch SPD pages (DDR5 page 4 for part number, page 1 for capacity).
+            // Restoring page 0 here keeps the hub off non-zero pages across crashes and non-thermal sticks.
+            ram.ChangePage(PageData.ThermalData);
+        }
+        catch
+        {
+            // Best-effort; DDR5 retry loop below still restores MR11 directly.
+        }
+
+        if (ram is not DDR5AccessorBase)
+            return;
+
+        RestoreDdr5Page0(bus, address);
+    }
+
+    private static void RestoreDdr5Page0(SMBusInterface bus, byte address)
+    {
+        try
+        {
+            for (int attempt = 0; attempt < PageResetMaxAttempts; attempt++)
+            {
+                int mr11 = bus.i2c_smbus_read_byte_data(address, Ddr5VirtualPageRegister);
+                if (mr11 >= 0 && (mr11 & Ddr5PageMask) == 0)
+                    return;
+
+                int status = bus.HasSPDWriteProtection
+                    ? bus.i2c_smbus_proc_call(address, 1, Ddr5VirtualPageRegister, 0)
+                    : bus.i2c_smbus_write_byte_data(address, Ddr5VirtualPageRegister, 0);
+
+                if (status >= 0)
+                {
+                    Thread.Sleep(1);
+                    int verify = bus.i2c_smbus_read_byte_data(address, Ddr5VirtualPageRegister);
+                    if (verify >= 0 && (verify & Ddr5PageMask) == 0)
+                        return;
+                }
+                else
+                {
+                    Thread.Sleep(1);
+                }
+            }
+        }
+        catch
+        {
+            // Never mask a detection exception or crash MemoryGroup if the bus disappears.
+        }
     }
 }
