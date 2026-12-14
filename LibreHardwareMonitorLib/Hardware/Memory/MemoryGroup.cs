@@ -127,7 +127,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                 }
 
                 List<Hardware> additions = [];
-                bool complete = ProbePendingSlots(_pendingSlots, settings, additions);
+                bool complete = ProbePendingSlots(_pendingSlots, settings, additions, _hardware.Count);
                 if (additions.Count > 0)
                 {
                     _hardware = [.. _hardware, .. additions];
@@ -184,7 +184,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         public byte Address { get; } = address;
     }
 
-    internal static bool ProbePendingSlots(List<PendingSlot> pendingSlots, ISettings settings, List<Hardware> additions)
+    internal static bool ProbePendingSlots(List<PendingSlot> pendingSlots, ISettings settings, List<Hardware> additions, int existingHardwareCount = 0)
     {
         List<PendingSlot> remaining = [];
 
@@ -204,6 +204,12 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                 additions.Add(memory);
             else
                 remaining.Add(slot);
+        }
+
+        if (existingHardwareCount + additions.Count == 0)
+        {
+            // Keep slots queued for boot-time retry when transient SPD reads yield zero DIMMs.
+            return false;
         }
 
         pendingSlots.Clear();

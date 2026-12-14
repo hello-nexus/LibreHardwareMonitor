@@ -98,7 +98,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\third_party\RAMSPDToolkit\RAMSPDToolkit.csproj" />
+    <ProjectReference Include="..\third_party\RAMSPDToolkit\RAMSPDToolkit.csproj"
+                      GlobalPropertiesToRemove="GeneratePackageOnBuild" />
   </ItemGroup>
 
   <ItemGroup>

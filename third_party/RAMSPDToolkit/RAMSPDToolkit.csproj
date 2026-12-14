@@ -99,7 +99,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\BlackSharp.Core\BlackSharp.Core.csproj" />
+    <ProjectReference Include="..\BlackSharp.Core\BlackSharp.Core.csproj"
+                      GlobalPropertiesToRemove="GeneratePackageOnBuild" />
     <PackageReference Include="System.Management" Version="10.0.13" />
   </ItemGroup>
 

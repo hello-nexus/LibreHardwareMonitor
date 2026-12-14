@@ -133,7 +133,6 @@ public class SmbusAccessGuardTests : IDisposable
     [Fact]
     public void ProbePendingSlots_retries_only_timed_out_slots_without_reprobing_completed_slots()
     {
-        // Waits 1 & 2 (slot 0x50 detect + create) succeed; wait 3 (slot 0x51 detect) times out; waits 4 & 5 (slot 0x51 retry) succeed.
         var sequencedMutex = new SequencedMutexHandle(true, true, false, true, true);
         SmbusAccessGuard.TestHandle = sequencedMutex;
 
@@ -162,6 +161,29 @@ public class SmbusAccessGuardTests : IDisposable
         Assert.Equal(slot50TransfersAfterFirstPass, bus.TransfersFor(0x50));
         Assert.Equal(0, bus.CurrentPageFor(0x50));
         Assert.Equal(0, bus.CurrentPageFor(0x51));
+    }
+
+    [Fact]
+    public void ProbePendingSlots_zero_dimms_returns_incomplete_and_retains_slots_for_retry()
+    {
+        var fakeMutex = new FakeMutexHandle(FakeMutexMode.Acquire);
+        SmbusAccessGuard.TestHandle = fakeMutex;
+
+        var bus = new CountingDdr5Bus(0x50) { FailAllTransfers = true };
+        var pending = new List<MemoryGroup.PendingSlot> { new(bus, 0x50) };
+        var additions = new List<Hardware>();
+
+        bool firstComplete = MemoryGroup.ProbePendingSlots(pending, new NullSettings(), additions);
+        Assert.False(firstComplete);
+        Assert.Empty(additions);
+        Assert.Single(pending);
+
+        bus.FailAllTransfers = false;
+        bool secondComplete = MemoryGroup.ProbePendingSlots(pending, new NullSettings(), additions);
+        Assert.True(secondComplete);
+        Assert.Single(additions);
+        Assert.Empty(pending);
+        Assert.Equal(0, bus.CurrentPageFor(0x50));
     }
 
     [WindowsOnlyFact]
@@ -348,6 +370,7 @@ public class SmbusAccessGuardTests : IDisposable
 
         public byte CurrentPage => CurrentPageFor(0x50);
         public int TransferCount { get; private set; }
+        public bool FailAllTransfers { get; set; }
 
         public CountingDdr5Bus(params byte[] addresses)
         {
@@ -365,7 +388,7 @@ public class SmbusAccessGuardTests : IDisposable
         protected override int I2CSMBusXfer(byte addr, byte read_write, byte command, int size, SMBusData data)
         {
             TransferCount++;
-            if (!_slots.TryGetValue(addr, out SlotState slot))
+            if (FailAllTransfers || !_slots.TryGetValue(addr, out SlotState slot))
                 return -6;
 
             slot.Transfers++;
