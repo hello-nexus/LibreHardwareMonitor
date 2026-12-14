@@ -11,6 +11,7 @@ using Xunit;
 
 namespace LibreHardwareMonitorLib.Tests;
 
+[Collection("SmbusAccessGuard")]
 public class SpdPageResetTests
 {
     private const byte Slot0Address = 0x50;

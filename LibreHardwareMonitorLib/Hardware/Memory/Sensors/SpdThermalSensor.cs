@@ -13,7 +13,7 @@ internal class SpdThermalSensor(string name, int index, SensorType sensorType, H
 {
     public bool UpdateSensor()
     {
-        if (!thermalSensor.UpdateTemperature())
+        if (!SmbusAccessGuard.TryRun(() => thermalSensor.UpdateTemperature(), out bool updated) || !updated)
             return false;
 
         Value = thermalSensor.Temperature;

@@ -159,7 +159,8 @@ internal class MemoryGroup : IGroup, IHardwareChanged
 
         bool ramDetected = false;
 
-        SMBusManager.DetectSMBuses();
+        if (!SmbusAccessGuard.TryRun(SMBusManager.DetectSMBuses))
+            return false;
 
         //Go through detected SMBuses
         foreach (SMBusInterface smbus in SMBusManager.RegisteredSMBuses)
@@ -168,7 +169,8 @@ internal class MemoryGroup : IGroup, IHardwareChanged
             for (byte i = SPDConstants.SPD_BEGIN; i <= SPDConstants.SPD_END; ++i)
             {
                 //Detect type of RAM, if available
-                SPDDetector detector = new(smbus, i);
+                if (!SmbusAccessGuard.TryRun(() => new SPDDetector(smbus, i), out SPDDetector detector))
+                    continue;
 
                 //RAM available and detected
                 if (detector.Accessor != null)
@@ -189,7 +191,11 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         List<Hardware> additions = [];
 
         foreach (DetectedDimm dimm in detected)
-            additions.Add(CreateDimmMemory(dimm.Bus, dimm.Address, dimm.Accessor, settings));
+        {
+            DimmMemory memory = CreateDimmMemory(dimm.Bus, dimm.Address, dimm.Accessor, settings);
+            if (memory != null)
+                additions.Add(memory);
+        }
 
         _hardware = [.. _hardware, .. additions];
         foreach (Hardware hardware in additions)
@@ -198,21 +204,29 @@ internal class MemoryGroup : IGroup, IHardwareChanged
 
     internal static DimmMemory CreateDimmMemory(SMBusInterface bus, byte address, SPDAccessor ram, ISettings settings)
     {
-        try
+        if (!SmbusAccessGuard.TryRun(() =>
         {
-            //Default value
-            string name = $"DIMM #{ram.Index}";
+            try
+            {
+                //Default value
+                string name = $"DIMM #{ram.Index}";
 
-            //Check if we can switch to the correct page
-            if (ram.ChangePage(PageData.ModulePartNumber))
-                name = $"{ram.GetModuleManufacturerString()} - {ram.ModulePartNumber()} (#{ram.Index})";
+                //Check if we can switch to the correct page
+                if (ram.ChangePage(PageData.ModulePartNumber))
+                    name = $"{ram.GetModuleManufacturerString()} - {ram.ModulePartNumber()} (#{ram.Index})";
 
-            return new DimmMemory(ram, name, new Identifier("memory", "dimm", $"{ram.Index}"), settings);
-        }
-        finally
+                return new DimmMemory(ram, name, new Identifier("memory", "dimm", $"{ram.Index}"), settings);
+            }
+            finally
+            {
+                RestorePage0(bus, address, ram);
+            }
+        }, out DimmMemory memory))
         {
-            RestorePage0(bus, address, ram);
+            return null;
         }
+
+        return memory;
     }
 
     internal static void RestorePage0(SMBusInterface bus, byte address, SPDAccessor ram)
