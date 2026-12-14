@@ -100,6 +100,8 @@
   <ItemGroup>
     <ProjectReference Include="..\third_party\RAMSPDToolkit\RAMSPDToolkit.csproj"
                       GlobalPropertiesToRemove="GeneratePackageOnBuild" />
+    <ProjectReference Include="..\third_party\BlackSharp.Core\BlackSharp.Core.csproj"
+                      GlobalPropertiesToRemove="GeneratePackageOnBuild" />
   </ItemGroup>
 
   <ItemGroup>
