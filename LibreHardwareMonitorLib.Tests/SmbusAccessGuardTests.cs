@@ -164,26 +164,32 @@ public class SmbusAccessGuardTests : IDisposable
     }
 
     [Fact]
-    public void ProbePendingSlots_zero_dimms_returns_incomplete_and_retains_slots_for_retry()
+    public void TryAddDimms_zero_dimms_with_virtual_and_total_memory_returns_incomplete_and_retries()
     {
         var fakeMutex = new FakeMutexHandle(FakeMutexMode.Acquire);
         SmbusAccessGuard.TestHandle = fakeMutex;
 
+        var settings = new NullSettings();
         var bus = new CountingDdr5Bus(0x50) { FailAllTransfers = true };
-        var pending = new List<MemoryGroup.PendingSlot> { new(bus, 0x50) };
-        var additions = new List<Hardware>();
+        var group = new MemoryGroup(settings, [new MemoryGroup.PendingSlot(bus, 0x50)]);
 
-        bool firstComplete = MemoryGroup.ProbePendingSlots(pending, new NullSettings(), additions);
-        Assert.False(firstComplete);
-        Assert.Empty(additions);
-        Assert.Single(pending);
+        Assert.Equal(2, group.Hardware.Count);
+        Assert.False(group.TryAddDimms(settings));
+        Assert.False(group.HadLockTimeout);
+        Assert.Contains("no DIMMs detected after retries", MemoryGroup.FormatRetryExhaustedLog(group.HadLockTimeout));
+        Assert.Equal(2, group.Hardware.Count);
 
         bus.FailAllTransfers = false;
-        bool secondComplete = MemoryGroup.ProbePendingSlots(pending, new NullSettings(), additions);
-        Assert.True(secondComplete);
-        Assert.Single(additions);
-        Assert.Empty(pending);
+        Assert.True(group.TryAddDimms(settings));
+        Assert.Equal(3, group.Hardware.Count);
+        Assert.IsType<DimmMemory>(group.Hardware[2]);
         Assert.Equal(0, bus.CurrentPageFor(0x50));
+
+        SmbusAccessGuard.TestHandle = new FakeMutexHandle(FakeMutexMode.Timeout);
+        var busyGroup = new MemoryGroup(settings, [new MemoryGroup.PendingSlot(bus, 0x51)]);
+        Assert.False(busyGroup.TryAddDimms(settings));
+        Assert.True(busyGroup.HadLockTimeout);
+        Assert.Contains("SMBus busy during detection", MemoryGroup.FormatRetryExhaustedLog(busyGroup.HadLockTimeout));
     }
 
     [WindowsOnlyFact]

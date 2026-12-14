@@ -27,6 +27,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
     private Exception _lastException;
     private bool _disposed = false;
     private bool _busesDetected = false;
+    private bool _hadLockTimeout = false;
     private readonly List<PendingSlot> _pendingSlots = [];
 
     public MemoryGroup(ISettings settings)
@@ -50,6 +51,14 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         {
             StartRetryTask(settings);
         }
+    }
+
+    internal MemoryGroup(ISettings settings, IEnumerable<PendingSlot> preloadedSlots)
+    {
+        _hardware.Add(new VirtualMemory(settings));
+        _hardware.Add(new TotalMemory(settings));
+        _busesDetected = true;
+        _pendingSlots.AddRange(preloadedSlots);
     }
 
 #pragma warning disable 67
@@ -97,7 +106,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         }
     }
 
-    private bool TryAddDimms(ISettings settings)
+    internal bool TryAddDimms(ISettings settings)
     {
         try
         {
@@ -126,8 +135,16 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                     }
                 }
 
+                int existingDimmCount = 0;
+                foreach (Hardware hardware in _hardware)
+                {
+                    if (hardware is DimmMemory)
+                        existingDimmCount++;
+                }
+
                 List<Hardware> additions = [];
-                bool complete = ProbePendingSlots(_pendingSlots, settings, additions, _hardware.Count);
+                bool complete = ProbePendingSlots(_pendingSlots, settings, additions, existingDimmCount, out bool hadLockTimeout);
+                _hadLockTimeout = hadLockTimeout;
                 if (additions.Count > 0)
                 {
                     _hardware = [.. _hardware, .. additions];
@@ -169,10 +186,16 @@ internal class MemoryGroup : IGroup, IHardwareChanged
 
             if (!completed && !_cancellationTokenSource.IsCancellationRequested)
             {
-                Console.Error.WriteLine("[lhm] RAM sensors unavailable: SMBus busy during detection");
+                Console.Error.WriteLine(FormatRetryExhaustedLog(_hadLockTimeout));
             }
         }, _cancellationTokenSource.Token);
     }
+
+    internal bool HadLockTimeout => _hadLockTimeout;
+
+    internal static string FormatRetryExhaustedLog(bool hadLockTimeout) => hadLockTimeout
+        ? "[lhm] RAM sensors unavailable: SMBus busy during detection"
+        : "[lhm] RAM sensors unavailable: no DIMMs detected after retries";
 
     private const byte Ddr5VirtualPageRegister = 11;
     private const byte Ddr5PageMask = 0x07;
@@ -184,7 +207,10 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         public byte Address { get; } = address;
     }
 
-    internal static bool ProbePendingSlots(List<PendingSlot> pendingSlots, ISettings settings, List<Hardware> additions, int existingHardwareCount = 0)
+    internal static bool ProbePendingSlots(List<PendingSlot> pendingSlots, ISettings settings, List<Hardware> additions, int existingDimmCount = 0)
+        => ProbePendingSlots(pendingSlots, settings, additions, existingDimmCount, out _);
+
+    internal static bool ProbePendingSlots(List<PendingSlot> pendingSlots, ISettings settings, List<Hardware> additions, int existingDimmCount, out bool hadLockTimeout)
     {
         List<PendingSlot> remaining = [];
 
@@ -206,7 +232,9 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                 remaining.Add(slot);
         }
 
-        if (existingHardwareCount + additions.Count == 0)
+        hadLockTimeout = remaining.Count > 0;
+
+        if (existingDimmCount + additions.Count == 0)
         {
             // Keep slots queued for boot-time retry when transient SPD reads yield zero DIMMs.
             return false;
