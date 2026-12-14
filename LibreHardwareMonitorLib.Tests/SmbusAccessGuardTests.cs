@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using BlackSharp.Core.Interop.Windows.Mutexes;
 using LibreHardwareMonitor.Hardware;
@@ -130,64 +131,120 @@ public class SmbusAccessGuardTests : IDisposable
     }
 
     [Fact]
+    public void ProbePendingSlots_retries_only_timed_out_slots_without_reprobing_completed_slots()
+    {
+        // Waits 1 & 2 (slot 0x50 detect + create) succeed; wait 3 (slot 0x51 detect) times out; waits 4 & 5 (slot 0x51 retry) succeed.
+        var sequencedMutex = new SequencedMutexHandle(true, true, false, true, true);
+        SmbusAccessGuard.TestHandle = sequencedMutex;
+
+        var bus = new CountingDdr5Bus(0x50, 0x51);
+        var pending = new List<MemoryGroup.PendingSlot>
+        {
+            new(bus, 0x50),
+            new(bus, 0x51),
+        };
+        var additions = new List<Hardware>();
+
+        bool firstComplete = MemoryGroup.ProbePendingSlots(pending, new NullSettings(), additions);
+        Assert.False(firstComplete);
+        Assert.Single(additions);
+        Assert.Equal("/memory/dimm/0", additions[0].Identifier.ToString());
+        Assert.Single(pending);
+        Assert.Equal((byte)0x51, pending[0].Address);
+
+        int slot50TransfersAfterFirstPass = bus.TransfersFor(0x50);
+
+        bool secondComplete = MemoryGroup.ProbePendingSlots(pending, new NullSettings(), additions);
+        Assert.True(secondComplete);
+        Assert.Empty(pending);
+        Assert.Equal(2, additions.Count);
+        Assert.Equal("/memory/dimm/1", additions[1].Identifier.ToString());
+        Assert.Equal(slot50TransfersAfterFirstPass, bus.TransfersFor(0x50));
+        Assert.Equal(0, bus.CurrentPageFor(0x50));
+        Assert.Equal(0, bus.CurrentPageFor(0x51));
+    }
+
+    [WindowsOnlyFact]
     [Trait("Platform", "Windows")]
     public void Windows_real_mutex_handles_abandoned_and_reentrancy()
     {
-        if (!OperatingSystem.IsWindows())
-            return;
-
         string name = @"Global\Nexus.LhmTest.Smbus." + Guid.NewGuid().ToString("N");
         SmbusAccessGuard.ISmbusMutexHandle handle = SmbusAccessGuard.CreateNamedHandleForTest(name);
         Assert.NotNull(handle);
 
-        // Abandon the mutex from a thread that exits without releasing.
+        bool abandonerAcquired = false;
+        Exception abandonerError = null;
         var abandoner = new Thread(() =>
         {
-            Assert.True(handle.TryWait(TimeSpan.FromSeconds(2), out _));
+            try
+            {
+                abandonerAcquired = handle.TryWait(TimeSpan.FromSeconds(2), out _);
+            }
+            catch (Exception ex)
+            {
+                abandonerError = ex;
+            }
         });
         abandoner.Start();
         abandoner.Join();
+        Assert.Null(abandonerError);
+        Assert.True(abandonerAcquired);
 
         Assert.True(handle.TryWait(TimeSpan.FromSeconds(2), out bool wasAbandoned));
         Assert.True(wasAbandoned);
 
-        // Re-entrant acquisition on the same thread must succeed and release cleanly.
         Assert.True(handle.TryWait(TimeSpan.FromSeconds(2), out bool nestedAbandoned));
         Assert.False(nestedAbandoned);
         handle.Release();
         handle.Release();
 
-        // Confirm another thread can acquire cleanly after release.
         bool acquiredOnOtherThread = false;
+        Exception verifierError = null;
         var verifier = new Thread(() =>
         {
-            if (handle.TryWait(TimeSpan.FromSeconds(2), out bool otherAbandoned))
+            try
             {
-                acquiredOnOtherThread = !otherAbandoned;
-                handle.Release();
+                if (handle.TryWait(TimeSpan.FromSeconds(2), out bool otherAbandoned))
+                {
+                    acquiredOnOtherThread = !otherAbandoned;
+                    handle.Release();
+                }
+            }
+            catch (Exception ex)
+            {
+                verifierError = ex;
             }
         });
         verifier.Start();
         verifier.Join();
+        Assert.Null(verifierError);
         Assert.True(acquiredOnOtherThread);
     }
 
-    [Fact]
+    [WindowsOnlyFact]
     [Trait("Platform", "Windows")]
     public void Windows_vendored_WorldMutex_treats_WAIT_ABANDONED_as_acquired_and_releases()
     {
-        if (!OperatingSystem.IsWindows())
-            return;
-
         string name = "Nexus.WorldMutexTest." + Guid.NewGuid().ToString("N");
         using var worldMutex = new WorldMutex(name);
 
+        bool abandonerLocked = false;
+        Exception abandonerError = null;
         var abandoner = new Thread(() =>
         {
-            Assert.True(worldMutex.Lock(2000));
+            try
+            {
+                abandonerLocked = worldMutex.Lock(2000);
+            }
+            catch (Exception ex)
+            {
+                abandonerError = ex;
+            }
         });
         abandoner.Start();
         abandoner.Join();
+        Assert.Null(abandonerError);
+        Assert.True(abandonerLocked);
 
         using (var guard = new WorldMutexGuard(worldMutex))
         {
@@ -196,14 +253,46 @@ public class SmbusAccessGuardTests : IDisposable
 
         // If WorldMutex.Lock leaked ownership on WAIT_ABANDONED, this thread would time out.
         bool acquiredAfterDispose = false;
+        Exception verifierError = null;
         var verifier = new Thread(() =>
         {
-            using var guard = new WorldMutexGuard(worldMutex);
-            acquiredAfterDispose = guard.IsLockAcquired;
+            try
+            {
+                using var guard = new WorldMutexGuard(worldMutex);
+                acquiredAfterDispose = guard.IsLockAcquired;
+            }
+            catch (Exception ex)
+            {
+                verifierError = ex;
+            }
         });
         verifier.Start();
         verifier.Join();
+        Assert.Null(verifierError);
         Assert.True(acquiredAfterDispose);
+    }
+
+    private sealed class WindowsOnlyFactAttribute : FactAttribute
+    {
+        public WindowsOnlyFactAttribute()
+        {
+            if (!OperatingSystem.IsWindows())
+                Skip = "Windows only";
+        }
+    }
+
+    private sealed class SequencedMutexHandle(params bool[] results) : SmbusAccessGuard.ISmbusMutexHandle
+    {
+        private int _index;
+
+        public bool TryWait(TimeSpan timeout, out bool wasAbandoned)
+        {
+            wasAbandoned = false;
+            int i = _index++;
+            return i < results.Length && results[i];
+        }
+
+        public void Release() { }
     }
 
     private enum FakeMutexMode
@@ -255,61 +344,59 @@ public class SmbusAccessGuardTests : IDisposable
 
     private sealed class CountingDdr5Bus : SMBusInterface
     {
-        private readonly byte[] _hub = new byte[128];
-        private readonly byte[] _eeprom = new byte[2048];
+        private readonly Dictionary<byte, SlotState> _slots = new();
 
-        public byte CurrentPage { get; private set; }
+        public byte CurrentPage => CurrentPageFor(0x50);
         public int TransferCount { get; private set; }
 
-        public CountingDdr5Bus()
+        public CountingDdr5Bus(params byte[] addresses)
         {
-            _hub[0] = 0x51;
-            _hub[1] = 0x18;
-            _hub[5] = 0x02;
-            _hub[26] = 0x00;
-            _hub[49] = 0x80;
-            _hub[50] = 0x02;
-            _eeprom[2] = 0x12;
-            _eeprom[4] = 0x04;
-            _eeprom[233] = 0x01;
-            _eeprom[234] = 0x00;
-            _eeprom[512] = 0x02;
-            _eeprom[513] = 0x9E;
+            if (addresses.Length == 0)
+                addresses = [0x50];
+
+            foreach (byte addr in addresses)
+                _slots[addr] = new SlotState();
         }
+
+        public int TransfersFor(byte addr) => _slots.TryGetValue(addr, out SlotState s) ? s.Transfers : 0;
+
+        public byte CurrentPageFor(byte addr) => _slots.TryGetValue(addr, out SlotState s) ? s.CurrentPage : (byte)0;
 
         protected override int I2CSMBusXfer(byte addr, byte read_write, byte command, int size, SMBusData data)
         {
             TransferCount++;
-            if (addr != 0x50)
+            if (!_slots.TryGetValue(addr, out SlotState slot))
                 return -6;
+
+            slot.Transfers++;
 
             if (size == I2CConstants.I2C_SMBUS_BYTE_DATA && read_write == I2CConstants.I2C_SMBUS_WRITE && command == 11)
             {
-                CurrentPage = (byte)(data.ByteData & 0x07);
-                _hub[11] = CurrentPage;
+                slot.CurrentPage = (byte)(data.ByteData & 0x07);
+                slot.Hub[11] = slot.CurrentPage;
                 return 0;
             }
 
             if (size == I2CConstants.I2C_SMBUS_BYTE_DATA && read_write == I2CConstants.I2C_SMBUS_READ)
             {
                 data.ByteData = command < 0x80
-                    ? (command == 11 ? CurrentPage : _hub[command])
-                    : _eeprom[(CurrentPage << 7) | (command & 0x7F)];
+                    ? (command == 11 ? slot.CurrentPage : slot.Hub[command])
+                    : slot.Eeprom[(slot.CurrentPage << 7) | (command & 0x7F)];
                 return 0;
             }
 
             if (size == I2CConstants.I2C_SMBUS_WORD_DATA && read_write == I2CConstants.I2C_SMBUS_READ && command < 0x7F)
             {
-                data.Word = (ushort)(_hub[command] | (_hub[command + 1] << 8));
+                data.Word = (ushort)(slot.Hub[command] | (slot.Hub[command + 1] << 8));
                 return 0;
             }
 
             if (size == I2CConstants.I2C_SMBUS_I2C_BLOCK_DATA && read_write == I2CConstants.I2C_SMBUS_READ && command >= 0x80)
             {
                 byte len = data[0];
-                int start = (CurrentPage << 7) | (command & 0x7F);
+                int start = (slot.CurrentPage << 7) | (command & 0x7F);
                 for (int i = 0; i < len; i++)
-                    data[i + 1] = _eeprom[start + i];
+                    data[i + 1] = slot.Eeprom[start + i];
                 return 0;
             }
 
@@ -317,5 +404,29 @@ public class SmbusAccessGuardTests : IDisposable
         }
 
         protected override int I2CXfer(byte addr, byte read_write, int? size, byte[] data) => -1;
+
+        private sealed class SlotState
+        {
+            public readonly byte[] Hub = new byte[128];
+            public readonly byte[] Eeprom = new byte[2048];
+            public byte CurrentPage;
+            public int Transfers;
+
+            public SlotState()
+            {
+                Hub[0] = 0x51;
+                Hub[1] = 0x18;
+                Hub[5] = 0x02;
+                Hub[26] = 0x00;
+                Hub[49] = 0x80;
+                Hub[50] = 0x02;
+                Eeprom[2] = 0x12;
+                Eeprom[4] = 0x04;
+                Eeprom[233] = 0x01;
+                Eeprom[234] = 0x00;
+                Eeprom[512] = 0x02;
+                Eeprom[513] = 0x9E;
+            }
+        }
     }
 }

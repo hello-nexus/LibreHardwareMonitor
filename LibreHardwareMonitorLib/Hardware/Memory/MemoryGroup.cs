@@ -26,6 +26,8 @@ internal class MemoryGroup : IGroup, IHardwareChanged
     private CancellationTokenSource _cancellationTokenSource;
     private Exception _lastException;
     private bool _disposed = false;
+    private bool _busesDetected = false;
+    private readonly List<PendingSlot> _pendingSlots = [];
 
     public MemoryGroup(ISettings settings)
     {
@@ -106,9 +108,34 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                     return false;
                 }
 
-                bool ramDetected = DetectThermalSensors(out List<DetectedDimm> detected, out bool incomplete);
-                bool allAdded = ramDetected && AddDimms(detected, settings);
-                return ramDetected && !incomplete && allAdded;
+                if (!_busesDetected)
+                {
+                    // DetectSMBuses runs at most once per MemoryGroup: it clears RegisteredSMBuses
+                    // and reloads PawnIO modules, so retries must never re-run it while DIMMs exist.
+                    SMBusManager.DetectSMBuses();
+                    if (SMBusManager.RegisteredSMBuses.Count == 0)
+                    {
+                        return false;
+                    }
+
+                    _busesDetected = true;
+                    foreach (SMBusInterface smbus in SMBusManager.RegisteredSMBuses)
+                    {
+                        for (byte i = SPDConstants.SPD_BEGIN; i <= SPDConstants.SPD_END; ++i)
+                            _pendingSlots.Add(new PendingSlot(smbus, i));
+                    }
+                }
+
+                List<Hardware> additions = [];
+                bool complete = ProbePendingSlots(_pendingSlots, settings, additions);
+                if (additions.Count > 0)
+                {
+                    _hardware = [.. _hardware, .. additions];
+                    foreach (Hardware hardware in additions)
+                        HardwareAdded?.Invoke(hardware);
+                }
+
+                return complete;
             }
         }
         catch (Exception ex)
@@ -127,6 +154,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         Task.Run(async () =>
         {
             int retryRemaining = 5;
+            bool completed = false;
 
             while (!_cancellationTokenSource.IsCancellationRequested && --retryRemaining > 0)
             {
@@ -134,8 +162,14 @@ internal class MemoryGroup : IGroup, IHardwareChanged
 
                 if (TryAddDimms(settings))
                 {
+                    completed = true;
                     break;
                 }
+            }
+
+            if (!completed && !_cancellationTokenSource.IsCancellationRequested)
+            {
+                Console.Error.WriteLine("[lhm] RAM sensors unavailable: SMBus busy during detection");
             }
         }, _cancellationTokenSource.Token);
     }
@@ -144,87 +178,37 @@ internal class MemoryGroup : IGroup, IHardwareChanged
     private const byte Ddr5PageMask = 0x07;
     private const int PageResetMaxAttempts = 5;
 
-    internal readonly struct DetectedDimm(SMBusInterface bus, byte address, SPDAccessor accessor)
+    internal readonly struct PendingSlot(SMBusInterface bus, byte address)
     {
         public SMBusInterface Bus { get; } = bus;
         public byte Address { get; } = address;
-        public SPDAccessor Accessor { get; } = accessor;
     }
 
-    private static bool DetectThermalSensors(out List<DetectedDimm> detected, out bool incomplete)
+    internal static bool ProbePendingSlots(List<PendingSlot> pendingSlots, ISettings settings, List<Hardware> additions)
     {
-        detected = [];
-        incomplete = false;
+        List<PendingSlot> remaining = [];
 
-        bool ramDetected = false;
-
-        // SMBusPawnIO.SMBusDetect locks WorldSMBusMutex internally (and aborts on timeout);
-        // keeping the outer guard off DetectSMBuses avoids holding it across PawnIO module loads.
-        SMBusManager.DetectSMBuses();
-
-        //Go through detected SMBuses
-        foreach (SMBusInterface smbus in SMBusManager.RegisteredSMBuses)
+        foreach (PendingSlot slot in pendingSlots)
         {
-            //Go through possible RAM slots
-            for (byte i = SPDConstants.SPD_BEGIN; i <= SPDConstants.SPD_END; ++i)
+            if (!SmbusAccessGuard.TryRun(() => new SPDDetector(slot.Bus, slot.Address), out SPDDetector detector))
             {
-                //Detect type of RAM, if available
-                if (!SmbusAccessGuard.TryRun(() => new SPDDetector(smbus, i), out SPDDetector detector))
-                {
-                    incomplete = true;
-                    continue;
-                }
-
-                //RAM available and detected
-                if (detector.Accessor != null)
-                {
-                    //Add all detected modules
-                    detected.Add(new DetectedDimm(smbus, i, detector.Accessor));
-
-                    ramDetected = true;
-                }
-            }
-        }
-
-        return ramDetected;
-    }
-
-    private bool AddDimms(List<DetectedDimm> detected, ISettings settings)
-    {
-        List<Hardware> additions = [];
-        bool allAdded = true;
-
-        foreach (DetectedDimm dimm in detected)
-        {
-            Identifier id = new("memory", "dimm", $"{dimm.Accessor.Index}");
-            bool alreadyPresent = false;
-            foreach (Hardware existing in _hardware)
-            {
-                if (existing.Identifier == id)
-                {
-                    alreadyPresent = true;
-                    break;
-                }
+                remaining.Add(slot);
+                continue;
             }
 
-            if (alreadyPresent)
+            if (detector.Accessor == null)
                 continue;
 
-            DimmMemory memory = CreateDimmMemory(dimm.Bus, dimm.Address, dimm.Accessor, settings);
+            DimmMemory memory = CreateDimmMemory(slot.Bus, slot.Address, detector.Accessor, settings);
             if (memory != null)
                 additions.Add(memory);
             else
-                allAdded = false;
+                remaining.Add(slot);
         }
 
-        if (additions.Count > 0)
-        {
-            _hardware = [.. _hardware, .. additions];
-            foreach (Hardware hardware in additions)
-                HardwareAdded?.Invoke(hardware);
-        }
-
-        return allAdded;
+        pendingSlots.Clear();
+        pendingSlots.AddRange(remaining);
+        return pendingSlots.Count == 0;
     }
 
     internal static DimmMemory CreateDimmMemory(SMBusInterface bus, byte address, SPDAccessor ram, ISettings settings)

@@ -335,13 +335,13 @@ namespace RAMSPDToolkit.I2CSMBus
             | Intel 83271 Specification Update says about SMBHSTSTS.                                                          |
             |                                                                                                                 |
             |-----------------------------------------------------------------------------------------------------------------|
-            | [Bit] 1  SMBus Interrupt/Host Completion (INTER)—R/WC.                                                          |
+            | [Bit] 1  SMBus Interrupt/Host Completion (INTER) - R/WC.                                                        |
             | 1 = Indicates that the host transaction has completed or that the source of an SMBus interrupt was the          |
             | completion of the last host command.                                                                            |
             | 0 = Host transaction has not completed or that an SMBus interrupt was not caused by host command completion.    |
             | This bit is only set by hardware and can only be reset by writing a 1 to this bit position.                     |
             |-----------------------------------------------------------------------------------------------------------------|
-            | [Bit] 0  Host Busy (HOST_BUSY)—RO.                                                                              |
+            | [Bit] 0  Host Busy (HOST_BUSY) - RO.                                                                            |
             | 1 = Indicates that the SMBus controller host interface is in the process of completing a command.               |
             | 0 = SMBus controller host interface is not processing a command. None of the other registers should be accessed |
             | if this bit is set. Note that there may be moderate latency before the transaction begins and the Host Busy bit |
