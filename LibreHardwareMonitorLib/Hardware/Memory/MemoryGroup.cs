@@ -106,11 +106,9 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                     return false;
                 }
 
-                if (DetectThermalSensors(out List<DetectedDimm> detected))
-                {
-                    AddDimms(detected, settings);
-                    return true;
-                }
+                bool ramDetected = DetectThermalSensors(out List<DetectedDimm> detected, out bool incomplete);
+                bool allAdded = ramDetected && AddDimms(detected, settings);
+                return ramDetected && !incomplete && allAdded;
             }
         }
         catch (Exception ex)
@@ -153,14 +151,16 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         public SPDAccessor Accessor { get; } = accessor;
     }
 
-    private static bool DetectThermalSensors(out List<DetectedDimm> detected)
+    private static bool DetectThermalSensors(out List<DetectedDimm> detected, out bool incomplete)
     {
         detected = [];
+        incomplete = false;
 
         bool ramDetected = false;
 
-        if (!SmbusAccessGuard.TryRun(SMBusManager.DetectSMBuses))
-            return false;
+        // SMBusPawnIO.SMBusDetect locks WorldSMBusMutex internally (and aborts on timeout);
+        // keeping the outer guard off DetectSMBuses avoids holding it across PawnIO module loads.
+        SMBusManager.DetectSMBuses();
 
         //Go through detected SMBuses
         foreach (SMBusInterface smbus in SMBusManager.RegisteredSMBuses)
@@ -170,7 +170,10 @@ internal class MemoryGroup : IGroup, IHardwareChanged
             {
                 //Detect type of RAM, if available
                 if (!SmbusAccessGuard.TryRun(() => new SPDDetector(smbus, i), out SPDDetector detector))
+                {
+                    incomplete = true;
                     continue;
+                }
 
                 //RAM available and detected
                 if (detector.Accessor != null)
@@ -186,20 +189,42 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         return ramDetected;
     }
 
-    private void AddDimms(List<DetectedDimm> detected, ISettings settings)
+    private bool AddDimms(List<DetectedDimm> detected, ISettings settings)
     {
         List<Hardware> additions = [];
+        bool allAdded = true;
 
         foreach (DetectedDimm dimm in detected)
         {
+            Identifier id = new("memory", "dimm", $"{dimm.Accessor.Index}");
+            bool alreadyPresent = false;
+            foreach (Hardware existing in _hardware)
+            {
+                if (existing.Identifier == id)
+                {
+                    alreadyPresent = true;
+                    break;
+                }
+            }
+
+            if (alreadyPresent)
+                continue;
+
             DimmMemory memory = CreateDimmMemory(dimm.Bus, dimm.Address, dimm.Accessor, settings);
             if (memory != null)
                 additions.Add(memory);
+            else
+                allAdded = false;
         }
 
-        _hardware = [.. _hardware, .. additions];
-        foreach (Hardware hardware in additions)
-            HardwareAdded?.Invoke(hardware);
+        if (additions.Count > 0)
+        {
+            _hardware = [.. _hardware, .. additions];
+            foreach (Hardware hardware in additions)
+                HardwareAdded?.Invoke(hardware);
+        }
+
+        return allAdded;
     }
 
     internal static DimmMemory CreateDimmMemory(SMBusInterface bus, byte address, SPDAccessor ram, ISettings settings)

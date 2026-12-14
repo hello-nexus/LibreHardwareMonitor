@@ -11,7 +11,7 @@ using RAMSPDToolkit.SPD.Interop.Shared;
 
 namespace LibreHardwareMonitor.Hardware.Memory;
 
-internal sealed class DimmMemory : Hardware
+internal sealed class DimmMemory : Hardware, ISpdDimmStatus
 {
     private readonly SpdThermalSensor _thermalSensor;
 
@@ -51,6 +51,8 @@ internal sealed class DimmMemory : Hardware
     }
 
     public override HardwareType HardwareType => HardwareType.Memory;
+
+    public bool LastReadTimedOut => _thermalSensor?.LastReadTimedOut ?? false;
 
     public override void Update()
     {

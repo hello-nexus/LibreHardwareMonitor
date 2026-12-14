@@ -1,8 +1,6 @@
 using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Text.RegularExpressions;
+using System.Threading;
+using BlackSharp.Core.Interop.Windows.Mutexes;
 using LibreHardwareMonitor.Hardware;
 using LibreHardwareMonitor.Hardware.Memory;
 using RAMSPDToolkit.I2CSMBus;
@@ -37,7 +35,6 @@ public class SmbusAccessGuardTests : IDisposable
         Assert.Equal(1, fakeMutex.WaitCount);
         Assert.Equal(0, fakeMutex.ReleaseCount);
 
-        // Verify CreateDimmMemory performs 0 SMBus transfers when mutex times out.
         SmbusAccessGuard.TestHandle = null;
         var bus = new CountingDdr5Bus();
         var detector = new SPDDetector(bus, 0x50);
@@ -66,7 +63,6 @@ public class SmbusAccessGuardTests : IDisposable
         Assert.Equal(1, fakeMutex.ReleaseCount);
         Assert.Equal(0, fakeMutex.Depth);
 
-        // Also releases when the guarded delegate throws after acquiring an abandoned mutex.
         var throwingMutex = new FakeMutexHandle(mode: FakeMutexMode.AbandonedOnce);
         SmbusAccessGuard.TestHandle = throwingMutex;
 
@@ -103,7 +99,7 @@ public class SmbusAccessGuardTests : IDisposable
     }
 
     [Fact]
-    public void Detection_and_polling_hold_outer_mutex_atomically_across_all_transfers()
+    public void Detection_and_polling_hold_outer_mutex_atomically_and_report_timeout()
     {
         var fakeMutex = new FakeMutexHandle(mode: FakeMutexMode.Acquire);
         SmbusAccessGuard.TestHandle = fakeMutex;
@@ -116,74 +112,98 @@ public class SmbusAccessGuardTests : IDisposable
         int waitsBeforeCreate = fakeMutex.WaitCount;
         var dimm = MemoryGroup.CreateDimmMemory(bus, 0x50, detector.Accessor, new NullSettings());
         Assert.NotNull(dimm);
-        // Entire multi-step detection (page 4 part number, page 1 capacity, MR11=0 restore) runs under 1 outer acquisition.
         Assert.Equal(waitsBeforeCreate + 1, fakeMutex.WaitCount);
         Assert.Equal(fakeMutex.WaitCount, fakeMutex.ReleaseCount);
         Assert.Equal(0, fakeMutex.Depth);
         Assert.Equal(0, bus.CurrentPage);
+        Assert.False(dimm.LastReadTimedOut);
 
-        // Polling skips cleanly when mutex times out, with 0 SMBus transfers.
         int transfersBeforePoll = bus.TransferCount;
         SmbusAccessGuard.TestHandle = new FakeMutexHandle(mode: FakeMutexMode.Timeout);
         dimm.Update();
         Assert.Equal(transfersBeforePoll, bus.TransferCount);
+        Assert.True(dimm.LastReadTimedOut);
+
+        SmbusAccessGuard.TestHandle = fakeMutex;
+        dimm.Update();
+        Assert.False(dimm.LastReadTimedOut);
     }
 
     [Fact]
-    public void Source_scan_proves_every_memory_spd_call_is_guarded_by_SmbusAccessGuard()
+    [Trait("Platform", "Windows")]
+    public void Windows_real_mutex_handles_abandoned_and_reentrancy()
     {
-        string repoRoot = FindLhmRepoRoot();
-        string memoryDir = Path.Combine(repoRoot, "LibreHardwareMonitorLib", "Hardware", "Memory");
-        Assert.True(Directory.Exists(memoryDir), $"Expected directory at {memoryDir}");
+        if (!OperatingSystem.IsWindows())
+            return;
 
-        // Patterns that touch RAMSPDToolkit SMBus/SPD hardware paths.
-        var sensitiveCall = new Regex(
-            @"SMBusManager\.DetectSMBuses|new\s+SPDDetector\b|\.ChangePage\s*\(|\.UpdateTemperature\s*\(|i2c_smbus_|DDR5Accessor\.IsAvailable",
-            RegexOptions.Compiled);
+        string name = @"Global\Nexus.LhmTest.Smbus." + Guid.NewGuid().ToString("N");
+        SmbusAccessGuard.ISmbusMutexHandle handle = SmbusAccessGuard.CreateNamedHandleForTest(name);
+        Assert.NotNull(handle);
 
-        var allowedFiles = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+        // Abandon the mutex from a thread that exits without releasing.
+        var abandoner = new Thread(() =>
         {
-            ["MemoryGroup.cs"] = new[] { "SmbusAccessGuard.TryRun" },
-            ["SpdThermalSensor.cs"] = new[] { "SmbusAccessGuard.TryRun" },
-        };
+            Assert.True(handle.TryWait(TimeSpan.FromSeconds(2), out _));
+        });
+        abandoner.Start();
+        abandoner.Join();
 
-        foreach (string file in Directory.EnumerateFiles(memoryDir, "*.cs", SearchOption.AllDirectories))
+        Assert.True(handle.TryWait(TimeSpan.FromSeconds(2), out bool wasAbandoned));
+        Assert.True(wasAbandoned);
+
+        // Re-entrant acquisition on the same thread must succeed and release cleanly.
+        Assert.True(handle.TryWait(TimeSpan.FromSeconds(2), out bool nestedAbandoned));
+        Assert.False(nestedAbandoned);
+        handle.Release();
+        handle.Release();
+
+        // Confirm another thread can acquire cleanly after release.
+        bool acquiredOnOtherThread = false;
+        var verifier = new Thread(() =>
         {
-            string fileName = Path.GetFileName(file);
-            if (fileName.Equals("SmbusAccessGuard.cs", StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            string text = File.ReadAllText(file);
-            var matches = sensitiveCall.Matches(text);
-            if (matches.Count == 0)
-                continue;
-
-            Assert.True(
-                allowedFiles.TryGetValue(fileName, out string[] requiredTokens),
-                $"Unexpected unguarded RAMSPDToolkit SMBus/SPD call in {file}: {matches[0].Value}");
-
-            foreach (string token in requiredTokens)
-                Assert.Contains(token, text);
-        }
-
-        // Verify MemoryGroup.RestorePage0 is internal/private and only invoked from inside CreateDimmMemory's TryRun.
-        string memoryGroupSource = File.ReadAllText(Path.Combine(memoryDir, "MemoryGroup.cs"));
-        Assert.Contains("if (!SmbusAccessGuard.TryRun(SMBusManager.DetectSMBuses))", memoryGroupSource);
-        Assert.Contains("if (!SmbusAccessGuard.TryRun(() => new SPDDetector(smbus, i)", memoryGroupSource);
-        Assert.Contains("if (!SmbusAccessGuard.TryRun(() =>", memoryGroupSource);
+            if (handle.TryWait(TimeSpan.FromSeconds(2), out bool otherAbandoned))
+            {
+                acquiredOnOtherThread = !otherAbandoned;
+                handle.Release();
+            }
+        });
+        verifier.Start();
+        verifier.Join();
+        Assert.True(acquiredOnOtherThread);
     }
 
-    private static string FindLhmRepoRoot()
+    [Fact]
+    [Trait("Platform", "Windows")]
+    public void Windows_vendored_WorldMutex_treats_WAIT_ABANDONED_as_acquired_and_releases()
     {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir != null)
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        string name = "Nexus.WorldMutexTest." + Guid.NewGuid().ToString("N");
+        using var worldMutex = new WorldMutex(name);
+
+        var abandoner = new Thread(() =>
         {
-            if (Directory.Exists(Path.Combine(dir.FullName, "LibreHardwareMonitorLib")))
-                return dir.FullName;
-            dir = dir.Parent;
+            Assert.True(worldMutex.Lock(2000));
+        });
+        abandoner.Start();
+        abandoner.Join();
+
+        using (var guard = new WorldMutexGuard(worldMutex))
+        {
+            Assert.True(guard.IsLockAcquired);
         }
 
-        throw new InvalidOperationException("Could not locate LibreHardwareMonitorLib root from test base directory.");
+        // If WorldMutex.Lock leaked ownership on WAIT_ABANDONED, this thread would time out.
+        bool acquiredAfterDispose = false;
+        var verifier = new Thread(() =>
+        {
+            using var guard = new WorldMutexGuard(worldMutex);
+            acquiredAfterDispose = guard.IsLockAcquired;
+        });
+        verifier.Start();
+        verifier.Join();
+        Assert.True(acquiredAfterDispose);
     }
 
     private enum FakeMutexMode

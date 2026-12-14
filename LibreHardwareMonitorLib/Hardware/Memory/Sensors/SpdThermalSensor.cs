@@ -11,9 +11,18 @@ namespace LibreHardwareMonitor.Hardware.Memory.Sensors;
 internal class SpdThermalSensor(string name, int index, SensorType sensorType, Hardware hardware, ISettings settings, IThermalSensor thermalSensor)
     : Sensor(name, index, sensorType, hardware, settings)
 {
+    public bool LastReadTimedOut { get; private set; }
+
     public bool UpdateSensor()
     {
-        if (!SmbusAccessGuard.TryRun(() => thermalSensor.UpdateTemperature(), out bool updated) || !updated)
+        if (!SmbusAccessGuard.TryRun(() => thermalSensor.UpdateTemperature(), out bool updated))
+        {
+            LastReadTimedOut = true;
+            return false;
+        }
+
+        LastReadTimedOut = false;
+        if (!updated)
             return false;
 
         Value = thermalSensor.Temperature;

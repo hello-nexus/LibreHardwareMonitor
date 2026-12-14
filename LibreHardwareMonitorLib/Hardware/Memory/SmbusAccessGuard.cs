@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Threading;
@@ -6,9 +7,17 @@ using System.Threading;
 namespace LibreHardwareMonitor.Hardware.Memory;
 
 /// <summary>
+/// Exposes whether the last SPD temperature read timed out waiting on the SMBus mutex
+/// so callers can count it toward backoff and avoid publishing stale readings as live.
+/// </summary>
+public interface ISpdDimmStatus
+{
+    bool LastReadTimedOut { get; }
+}
+
+/// <summary>
 /// Acquires the system-wide SMBus mutex around multi-step SPD operations so page-select + read + restore
-/// stays atomic and RAMSPDToolkit's inner WorldMutexGuard re-enters cleanly instead of timing out unlocked
-/// or leaking ownership on WAIT_ABANDONED.
+/// stays atomic against concurrent SMBus users.
 /// </summary>
 public static class SmbusAccessGuard
 {
@@ -17,6 +26,7 @@ public static class SmbusAccessGuard
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromMilliseconds(1500);
 
     private static readonly object InitLock = new();
+    private static bool _initAttempted;
     private static ISmbusMutexHandle _realHandle;
 
     internal interface ISmbusMutexHandle
@@ -26,8 +36,13 @@ public static class SmbusAccessGuard
         void Release();
     }
 
-    // Test seam for deterministic fake-mutex coverage off Windows.
     internal static ISmbusMutexHandle TestHandle { get; set; }
+
+    internal static ISmbusMutexHandle CreateNamedHandleForTest(string name)
+    {
+        Mutex mutex = CreateOrOpenExistingMutex(name);
+        return mutex != null ? new RealSmbusMutexHandle(mutex) : null;
+    }
 
     public static bool TryRun(Action action, TimeSpan? timeout = null)
     {
@@ -74,17 +89,24 @@ public static class SmbusAccessGuard
         if (!IsWindows())
             return null;
 
-        ISmbusMutexHandle handle = Volatile.Read(ref _realHandle);
-        if (handle != null)
-            return handle;
+        if (Volatile.Read(ref _initAttempted))
+            return Volatile.Read(ref _realHandle);
 
         lock (InitLock)
         {
-            if (_realHandle == null)
+            if (!_initAttempted)
             {
                 Mutex mutex = CreateOrOpenExistingMutex(MutexName);
                 if (mutex != null)
-                    _realHandle = new RealSmbusMutexHandle(mutex);
+                {
+                    Volatile.Write(ref _realHandle, new RealSmbusMutexHandle(mutex));
+                }
+                else
+                {
+                    Console.Error.WriteLine($"[lhm] failed to open or create {MutexName}; skipping SPD reads");
+                }
+
+                Volatile.Write(ref _initAttempted, true);
             }
 
             return _realHandle;
@@ -147,13 +169,8 @@ public static class SmbusAccessGuard
             }
             catch (AbandonedMutexException)
             {
-                // WAIT_ABANDONED grants ownership to this thread; caller must release in finally.
                 wasAbandoned = true;
                 return true;
-            }
-            catch (ObjectDisposedException)
-            {
-                return false;
             }
         }
 
@@ -163,11 +180,10 @@ public static class SmbusAccessGuard
             {
                 mutex.ReleaseMutex();
             }
-            catch (ApplicationException)
+            catch (ApplicationException ex)
             {
-            }
-            catch (ObjectDisposedException)
-            {
+                Trace.WriteLine($"[lhm] SMBus mutex release failed: {ex.Message}");
+                Console.Error.WriteLine($"[lhm] SMBus mutex release failed: {ex.Message}");
             }
         }
     }
