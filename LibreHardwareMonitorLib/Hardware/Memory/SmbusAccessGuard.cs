@@ -80,6 +80,31 @@ public static class SmbusAccessGuard
         }
     }
 
+    /// <summary>
+    /// Blocks until the SMBus lock can be taken, releases it at once and returns true; false when
+    /// cancelled or when there is no lock to wait on. Wakes as soon as the lock frees up.
+    /// </summary>
+    internal static bool WaitUntilFree(CancellationToken token)
+    {
+        ISmbusMutexHandle handle = ResolveHandle();
+        if (handle == null)
+            return false;
+
+        while (!token.IsCancellationRequested)
+        {
+            if (handle.TryWait(WaitSlice, out _))
+            {
+                handle.Release();
+                return !token.IsCancellationRequested;
+            }
+        }
+
+        return false;
+    }
+
+    // Upper bound on how late a cancellation is noticed while the lock stays busy.
+    internal static TimeSpan WaitSlice { get; set; } = TimeSpan.FromSeconds(5);
+
     private static ISmbusMutexHandle ResolveHandle()
     {
         ISmbusMutexHandle test = TestHandle;

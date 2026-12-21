@@ -121,9 +121,17 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                 {
                     // DetectSMBuses runs at most once per MemoryGroup: it clears RegisteredSMBuses
                     // and reloads PawnIO modules, so retries must never re-run it while DIMMs exist.
-                    SMBusManager.DetectSMBuses();
+                    // Bus detection takes the SMBus lock itself and finds no bus when it is refused,
+                    // so take it here first: a refusal then counts as busy, not as no RAM.
+                    if (!SmbusAccessGuard.TryRun(SMBusManager.DetectSMBuses))
+                    {
+                        _hadLockTimeout = true;
+                        return false;
+                    }
+
                     if (SMBusManager.RegisteredSMBuses.Count == 0)
                     {
+                        _hadLockTimeout = false;
                         return false;
                     }
 
@@ -167,28 +175,82 @@ internal class MemoryGroup : IGroup, IHardwareChanged
     private void StartRetryTask(ISettings settings)
     {
         _cancellationTokenSource = new CancellationTokenSource();
+        CancellationToken token = _cancellationTokenSource.Token;
 
-        Task.Run(async () =>
+        // A dedicated thread: while the lock stays busy it blocks on the SMBus mutex itself.
+        Task.Factory.StartNew(() =>
         {
-            int retryRemaining = 5;
-            bool completed = false;
-
-            while (!_cancellationTokenSource.IsCancellationRequested && --retryRemaining > 0)
+            try
             {
-                await Task.Delay(TimeSpan.FromSeconds(2.5), _cancellationTokenSource.Token).ConfigureAwait(false);
+                RunRetries(() => TryAddDimms(settings),
+                           () => _hadLockTimeout,
+                           delay => !token.WaitHandle.WaitOne(delay),
+                           () => SmbusAccessGuard.WaitUntilFree(token),
+                           () => token.IsCancellationRequested,
+                           message => Console.Error.WriteLine(message));
+            }
+            catch (ObjectDisposedException)
+            {
+                // Closed while waiting.
+            }
+        }, token, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    }
 
-                if (TryAddDimms(settings))
-                {
-                    completed = true;
-                    break;
-                }
+    internal const int QuickRetries = 4;
+    internal static readonly TimeSpan QuickRetryDelay = TimeSpan.FromSeconds(2.5);
+    internal static readonly TimeSpan BusyRetryInterval = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// The quick boot retries, then, while detection keeps failing only because another program holds
+    /// the SMBus lock, one more detection each time the lock frees up, at most one per
+    /// <see cref="BusyRetryInterval" />. Never reads without the lock.
+    /// </summary>
+    /// <param name="sleep">Waits the given time; false when cancelled.</param>
+    /// <param name="waitUntilFree">Blocks until the lock can be taken (it is released at once); false when cancelled.</param>
+    internal static bool RunRetries(Func<bool> tryAdd, Func<bool> hadLockTimeout, Func<TimeSpan, bool> sleep, Func<bool> waitUntilFree, Func<bool> cancelled, Action<string> log)
+    {
+        for (int i = 0; i < QuickRetries; i++)
+        {
+            if (!sleep(QuickRetryDelay))
+                return false;
+
+            if (tryAdd())
+                return true;
+        }
+
+        if (cancelled())
+            return false;
+
+        if (!hadLockTimeout())
+        {
+            log(FormatRetryExhaustedLog(false));
+            return false;
+        }
+
+        log("[lhm] RAM detection refused: SMBus busy; detecting again once it frees up");
+        while (true)
+        {
+            if (!waitUntilFree() || cancelled())
+                return false;
+
+            if (tryAdd())
+            {
+                log("[lhm] RAM detection complete after the SMBus freed up");
+                return true;
             }
 
-            if (!completed && !_cancellationTokenSource.IsCancellationRequested)
+            if (cancelled())
+                return false;
+
+            if (!hadLockTimeout())
             {
-                Console.Error.WriteLine(FormatRetryExhaustedLog(_hadLockTimeout));
+                log(FormatRetryExhaustedLog(false));
+                return false;
             }
-        }, _cancellationTokenSource.Token);
+
+            if (!sleep(BusyRetryInterval))
+                return false;
+        }
     }
 
     internal bool HadLockTimeout => _hadLockTimeout;
