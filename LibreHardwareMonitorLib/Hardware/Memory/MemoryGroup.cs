@@ -26,6 +26,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
     private CancellationTokenSource _cancellationTokenSource;
     private Exception _lastException;
     private bool _disposed = false;
+    private volatile bool _closing;
     private bool _busesDetected = false;
     private bool _hadLockTimeout = false;
     private readonly List<PendingSlot> _pendingSlots = [];
@@ -53,11 +54,11 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         }
     }
 
-    internal MemoryGroup(ISettings settings, IEnumerable<PendingSlot> preloadedSlots)
+    internal MemoryGroup(ISettings settings, IEnumerable<PendingSlot> preloadedSlots, bool busesDetected = true)
     {
         _hardware.Add(new VirtualMemory(settings));
         _hardware.Add(new TotalMemory(settings));
-        _busesDetected = true;
+        _busesDetected = busesDetected;
         _pendingSlots.AddRange(preloadedSlots);
     }
 
@@ -92,6 +93,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
 
     public void Close()
     {
+        _closing = true;
         _cancellationTokenSource?.Cancel();
         _cancellationTokenSource?.Dispose();
         _cancellationTokenSource = null;
@@ -151,7 +153,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                 }
 
                 List<Hardware> additions = [];
-                bool complete = ProbePendingSlots(_pendingSlots, settings, additions, existingDimmCount, out bool hadLockTimeout);
+                bool complete = ProbePendingSlots(_pendingSlots, settings, additions, existingDimmCount, out bool hadLockTimeout, () => _closing);
                 _hadLockTimeout = hadLockTimeout;
                 if (additions.Count > 0)
                 {
@@ -166,6 +168,8 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         catch (Exception ex)
         {
             _lastException = ex;
+            // A pass that threw failed for its own reason; a stale busy flag would keep the retry loop going.
+            _hadLockTimeout = false;
             Debug.Assert(false, "Exception while detecting RAM: " + ex.Message);
         }
 
@@ -230,7 +234,15 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         log("[lhm] RAM detection refused: SMBus busy; detecting again once it frees up");
         while (true)
         {
-            if (!waitUntilFree() || cancelled())
+            if (!waitUntilFree())
+            {
+                if (!cancelled())
+                    log(FormatRetryExhaustedLog(true));
+
+                return false;
+            }
+
+            if (cancelled())
                 return false;
 
             if (tryAdd())
@@ -272,12 +284,19 @@ internal class MemoryGroup : IGroup, IHardwareChanged
     internal static bool ProbePendingSlots(List<PendingSlot> pendingSlots, ISettings settings, List<Hardware> additions, int existingDimmCount = 0)
         => ProbePendingSlots(pendingSlots, settings, additions, existingDimmCount, out _);
 
-    internal static bool ProbePendingSlots(List<PendingSlot> pendingSlots, ISettings settings, List<Hardware> additions, int existingDimmCount, out bool hadLockTimeout)
+    internal static bool ProbePendingSlots(List<PendingSlot> pendingSlots, ISettings settings, List<Hardware> additions, int existingDimmCount, out bool hadLockTimeout, Func<bool> stop = null)
     {
         List<PendingSlot> remaining = [];
 
         foreach (PendingSlot slot in pendingSlots)
         {
+            // Close waits on this pass, and each slot can wait out the lock timeout.
+            if (stop?.Invoke() == true)
+            {
+                remaining.Add(slot);
+                continue;
+            }
+
             if (!SmbusAccessGuard.TryRun(() => new SPDDetector(slot.Bus, slot.Address), out SPDDetector detector))
             {
                 remaining.Add(slot);

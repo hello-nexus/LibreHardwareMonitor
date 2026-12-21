@@ -119,6 +119,29 @@ public class MemoryRedetectTests : IDisposable
     }
 
     [Fact]
+    public void No_lock_to_wait_on_stops_and_says_the_bus_was_busy()
+    {
+        var rig = new Rig { WaitResult = () => false };
+        for (int i = 0; i < MemoryGroup.QuickRetries; i++)
+            rig.Attempts.Enqueue((false, true));
+
+        Assert.False(rig.Run());
+        Assert.Equal(MemoryGroup.FormatRetryExhaustedLog(true), rig.Log[^1]);
+    }
+
+    [Fact]
+    public void Bus_detection_refused_by_the_lock_counts_as_busy_not_as_no_ram()
+    {
+        SmbusAccessGuard.TestHandle = new StepMutexHandle(busyWaits: int.MaxValue);
+        var settings = new NullSettings();
+        var group = new MemoryGroup(settings, [], busesDetected: false);
+
+        Assert.False(group.TryAddDimms(settings));
+        Assert.True(group.HadLockTimeout);
+        Assert.Equal(2, group.Hardware.Count);
+    }
+
+    [Fact]
     public void Busy_then_no_ram_stops_and_logs_no_dimms()
     {
         var rig = new Rig();
@@ -181,6 +204,25 @@ public class MemoryRedetectTests : IDisposable
         Assert.False(SmbusAccessGuard.WaitUntilFree(cts.Token));
         Assert.Equal(3, handle.Waits);
         Assert.Equal(0, handle.Releases);
+    }
+
+    [Fact]
+    public void A_closing_group_leaves_the_remaining_slots_unprobed()
+    {
+        List<MemoryGroup.PendingSlot> slots = [new(null, 0x50), new(null, 0x51)];
+        List<LibreHardwareMonitor.Hardware.Hardware> additions = [];
+
+        Assert.False(MemoryGroup.ProbePendingSlots(slots, new NullSettings(), additions, 0, out _, () => true));
+        Assert.Empty(additions);
+        Assert.Equal(2, slots.Count);
+    }
+
+    private sealed class NullSettings : LibreHardwareMonitor.Hardware.ISettings
+    {
+        public bool Contains(string name) => false;
+        public void SetValue(string name, string value) { }
+        public string GetValue(string name, string value) => value;
+        public void Remove(string name) { }
     }
 
     private sealed class StepMutexHandle(int busyWaits) : SmbusAccessGuard.ISmbusMutexHandle
