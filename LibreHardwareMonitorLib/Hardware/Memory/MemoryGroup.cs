@@ -21,6 +21,7 @@ namespace LibreHardwareMonitor.Hardware.Memory;
 internal class MemoryGroup : IGroup, IHardwareChanged
 {
     private static readonly object _lock = new();
+    private static volatile bool _detectionStopped;
     private List<Hardware> _hardware = [];
 
     private CancellationTokenSource _cancellationTokenSource;
@@ -108,13 +109,28 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         }
     }
 
+    internal static bool DetectionStopped
+    {
+        get => _detectionStopped;
+        set => _detectionStopped = value;
+    }
+
+    internal static bool WaitForDetectionPass(TimeSpan timeout)
+    {
+        if (!Monitor.TryEnter(_lock, timeout))
+            return false;
+
+        Monitor.Exit(_lock);
+        return true;
+    }
+
     internal bool TryAddDimms(ISettings settings)
     {
         try
         {
             lock (_lock)
             {
-                if (_disposed)
+                if (_disposed || _detectionStopped)
                 {
                     return false;
                 }
@@ -153,7 +169,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                 }
 
                 List<Hardware> additions = [];
-                bool complete = ProbePendingSlots(_pendingSlots, settings, additions, existingDimmCount, out bool hadLockTimeout, () => _closing);
+                bool complete = ProbePendingSlots(_pendingSlots, settings, additions, existingDimmCount, out bool hadLockTimeout, () => _closing || _detectionStopped);
                 _hadLockTimeout = hadLockTimeout;
                 if (additions.Count > 0)
                 {
@@ -190,7 +206,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                            () => _hadLockTimeout,
                            delay => !token.WaitHandle.WaitOne(delay),
                            () => SmbusAccessGuard.WaitUntilFree(token),
-                           () => token.IsCancellationRequested,
+                           () => token.IsCancellationRequested || _detectionStopped,
                            message => Console.Error.WriteLine(message));
             }
             catch (ObjectDisposedException)
