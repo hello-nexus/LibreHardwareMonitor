@@ -81,6 +81,16 @@ public static class SmbusAccessGuard
     }
 
     /// <summary>
+    /// Stops RAM detection in this process for good, for a host about to exit: no slot is probed after this.
+    /// Waits up to <paramref name="timeout"/> for a pass in progress; true when none is left running.
+    /// </summary>
+    public static bool StopDetection(TimeSpan timeout)
+    {
+        MemoryGroup.DetectionStopped = true;
+        return MemoryGroup.WaitForDetectionPass(timeout);
+    }
+
+    /// <summary>
     /// Blocks until the SMBus lock can be taken, releases it at once and returns true; false when
     /// cancelled or when there is no lock to wait on. Wakes as soon as the lock frees up.
     /// </summary>
