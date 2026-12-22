@@ -209,8 +209,12 @@ internal class MemoryGroup : IGroup, IHardwareChanged
     /// the SMBus lock, one more detection each time the lock frees up, at most one per
     /// <see cref="BusyRetryInterval" />. Never reads without the lock.
     /// </summary>
+    /// <param name="tryAdd">Runs one detection pass; true when nothing is left to detect.</param>
+    /// <param name="hadLockTimeout">Whether the last pass was refused the lock.</param>
     /// <param name="sleep">Waits the given time; false when cancelled.</param>
     /// <param name="waitUntilFree">Blocks until the lock can be taken (it is released at once); false when cancelled.</param>
+    /// <param name="cancelled">Whether the group is closing.</param>
+    /// <param name="log">Receives one line per outcome.</param>
     internal static bool RunRetries(Func<bool> tryAdd, Func<bool> hadLockTimeout, Func<TimeSpan, bool> sleep, Func<bool> waitUntilFree, Func<bool> cancelled, Action<string> log)
     {
         for (int i = 0; i < QuickRetries; i++)
