@@ -453,6 +453,50 @@ public class StuckBusCheckTests : IDisposable
     }
 
     [Fact]
+    public void A_recheck_failure_is_logged_once_and_again_after_the_bus_answered()
+    {
+        int status = 0;
+        MemoryGroup group = Group(new ScriptedBus(_ => status is 0 ? throw new InvalidOperationException("gone") : status));
+
+        Assert.Single(ErrorsWhile(() => { group.BusAnswers(); group.BusAnswers(); }));
+        status = Timeout;
+        group.BusAnswers();
+        status = 0;
+        Assert.Empty(ErrorsWhile(() => group.BusAnswers()));
+
+        status = NoDevice;
+        Assert.True(group.BusAnswers());
+        status = 0;
+        Assert.Contains("RAM bus recheck failed", Assert.Single(ErrorsWhile(() => group.BusAnswers())));
+    }
+
+    [Fact]
+    public void A_scan_that_keeps_failing_is_logged_once_though_every_recheck_answers()
+    {
+        int status = Timeout;
+        MemoryGroup group = Group(new ScriptedBus(_ => status is 0 ? throw new InvalidOperationException("scan") : status));
+        group.TryAddDimms(_settings);
+
+        string[] lines = ErrorsWhile(() => WithoutAsserts(() =>
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                status = NoDevice;
+                Assert.True(group.BusAnswers());
+                status = 0;
+                group.TryAddDimms(_settings);
+            }
+        }));
+
+        Assert.Contains("RAM scan after a stuck bus failed", Assert.Single(lines));
+        Assert.True(group.Stuck);
+
+        status = NoDevice;
+        group.TryAddDimms(_settings);
+        Assert.Equal(1, _recovered);
+    }
+
+    [Fact]
     public void A_scan_that_throws_reports_no_recovery_until_one_ends()
     {
         var bus = new SwitchBus(new ScriptedBus(_ => Timeout), SpdPageResetTests.Ddr5Bus(0x50));

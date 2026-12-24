@@ -32,7 +32,8 @@ internal class MemoryGroup : IGroup, IHardwareChanged
     private bool _hadLockTimeout = false;
     private volatile bool _stuck;
     private bool _busCheckLogged;
-    private string _lastFailureLogged;
+    private string _recheckFailureLogged;
+    private string _scanFailureLogged;
     private readonly List<PendingSlot> _pendingSlots = [];
     private readonly Func<SMBusInterface, bool> _isI801 = StuckBusCheck.IsI801;
 
@@ -214,6 +215,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                 // A pass that was cut short or found nothing for want of the lock has not scanned the bus yet.
                 recovered = SmbusHealth.IsHeldBy(this) && !Stopping() && (additions.Count > 0 || !hadLockTimeout);
                 _stuck = false;
+                _scanFailureLogged = null;
                 return complete;
             }
         }
@@ -225,7 +227,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
             // The scan that ends a stuck verdict has not finished, so the verdict stays and the scan is tried again.
             _stuck = SmbusHealth.IsHeldBy(this);
             if (_stuck)
-                LogFailure("RAM scan after a stuck bus", ex);
+                LogFailure("RAM scan after a stuck bus", ex, ref _scanFailureLogged);
 
             Debug.Assert(false, "Exception while detecting RAM: " + ex.Message);
         }
@@ -280,14 +282,14 @@ internal class MemoryGroup : IGroup, IHardwareChanged
 
     private bool Stopping() => _closing || _detectionStopped;
 
-    // Repeats at every recheck, so only a new message is worth a line.
-    private void LogFailure(string what, Exception ex)
+    // Repeats at every recheck, so only a new message, or one that returns after a success, is worth a line.
+    private static void LogFailure(string what, Exception ex, ref string lastLogged)
     {
         string line = $"[lhm] {what} failed, trying again: {ex.GetType().Name}: {ex.Message}";
-        if (line == _lastFailureLogged)
+        if (line == lastLogged)
             return;
 
-        _lastFailureLogged = line;
+        lastLogged = line;
         Console.Error.WriteLine(line);
     }
 
@@ -303,17 +305,23 @@ internal class MemoryGroup : IGroup, IHardwareChanged
             {
                 foreach (PendingSlot slot in _pendingSlots)
                 {
-                    if (slot.Bus != null && _isI801(slot.Bus))
-                        return StuckBusCheck.IsAnswer(StuckBusCheck.ReadOnce(slot.Bus, slot.Address));
+                    if (slot.Bus == null || !_isI801(slot.Bus))
+                        continue;
+
+                    if (!StuckBusCheck.IsAnswer(StuckBusCheck.ReadOnce(slot.Bus, slot.Address)))
+                        return false;
+
+                    break;
                 }
             }
             catch (Exception ex)
             {
                 // On the retry thread: letting this out would end the rechecks and leave the bus marked stuck for good.
-                LogFailure("RAM bus recheck", ex);
+                LogFailure("RAM bus recheck", ex, ref _recheckFailureLogged);
                 return false;
             }
 
+            _recheckFailureLogged = null;
             return true;
         }
     }
