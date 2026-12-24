@@ -32,6 +32,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
     private bool _hadLockTimeout = false;
     private volatile bool _stuck;
     private bool _busCheckLogged;
+    private string _lastFailureLogged;
     private readonly List<PendingSlot> _pendingSlots = [];
     private readonly Func<SMBusInterface, bool> _isI801 = StuckBusCheck.IsI801;
 
@@ -114,7 +115,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
             _disposed = true;
 
             _stuck = false;
-            SmbusHealth.Clear();
+            SmbusHealth.Clear(this);
         }
     }
 
@@ -140,8 +141,9 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         bool complete = TryAddDimms(settings, out bool recovered);
 
         // Outside the lock and after the scan, so a host that rescans the bus on this does not collide with it.
-        if (recovered)
-            SmbusHealth.ReportRecovered();
+        // Close or shutdown may have come in between.
+        if (recovered && !Stopping())
+            SmbusHealth.ReportRecovered(this);
 
         return complete;
     }
@@ -196,7 +198,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                 {
                     _hadLockTimeout = false;
                     _stuck = true;
-                    SmbusHealth.MarkStuck();
+                    SmbusHealth.MarkStuck(this);
                     return false;
                 }
 
@@ -210,7 +212,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                 }
 
                 // A pass that was cut short or found nothing for want of the lock has not scanned the bus yet.
-                recovered = SmbusHealth.Stuck && !Stopping() && (additions.Count > 0 || !hadLockTimeout);
+                recovered = SmbusHealth.IsHeldBy(this) && !Stopping() && (additions.Count > 0 || !hadLockTimeout);
                 _stuck = false;
                 return complete;
             }
@@ -220,8 +222,11 @@ internal class MemoryGroup : IGroup, IHardwareChanged
             _lastException = ex;
             // A pass that threw failed for its own reason; a stale busy flag would keep the retry loop going.
             _hadLockTimeout = false;
-            _stuck = false;
-            recovered = SmbusHealth.Stuck && !Stopping();
+            // The scan that ends a stuck verdict has not finished, so the verdict stays and the scan is tried again.
+            _stuck = SmbusHealth.IsHeldBy(this);
+            if (_stuck)
+                LogFailure("RAM scan after a stuck bus", ex);
+
             Debug.Assert(false, "Exception while detecting RAM: " + ex.Message);
         }
 
@@ -275,6 +280,17 @@ internal class MemoryGroup : IGroup, IHardwareChanged
 
     private bool Stopping() => _closing || _detectionStopped;
 
+    // Repeats at every recheck, so only a new message is worth a line.
+    private void LogFailure(string what, Exception ex)
+    {
+        string line = $"[lhm] {what} failed, trying again: {ex.GetType().Name}: {ex.Message}";
+        if (line == _lastFailureLogged)
+            return;
+
+        _lastFailureLogged = line;
+        Console.Error.WriteLine(line);
+    }
+
     /// <summary>One read of a stuck bus, under the lock that <see cref="Close" /> and shutdown wait on.</summary>
     internal bool BusAnswers()
     {
@@ -283,15 +299,26 @@ internal class MemoryGroup : IGroup, IHardwareChanged
             if (_disposed || Stopping())
                 return false;
 
-            foreach (PendingSlot slot in _pendingSlots)
+            try
             {
-                if (slot.Bus != null && _isI801(slot.Bus))
-                    return StuckBusCheck.IsAnswer(StuckBusCheck.ReadOnce(slot.Bus, slot.Address));
+                foreach (PendingSlot slot in _pendingSlots)
+                {
+                    if (slot.Bus != null && _isI801(slot.Bus))
+                        return StuckBusCheck.IsAnswer(StuckBusCheck.ReadOnce(slot.Bus, slot.Address));
+                }
+            }
+            catch (Exception ex)
+            {
+                // On the retry thread: letting this out would end the rechecks and leave the bus marked stuck for good.
+                LogFailure("RAM bus recheck", ex);
+                return false;
             }
 
             return true;
         }
     }
+
+    internal Task RetryTask { get; private set; } = Task.CompletedTask;
 
     internal void StartRetryTask(ISettings settings)
     {
@@ -299,29 +326,39 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         CancellationToken token = _cancellationTokenSource.Token;
 
         // A dedicated thread: while the lock stays busy it blocks on the SMBus mutex itself.
-        Task.Factory.StartNew(() =>
+        RetryTask = Task.Factory.StartNew(() =>
         {
             try
             {
                 bool Cancelled() => token.IsCancellationRequested || _detectionStopped;
                 WaitHandle[] wakeups = [token.WaitHandle, SmbusHealth.RecheckSignal];
+                var stuckFor = Stopwatch.StartNew();
+                bool answerLogged = false;
 
                 RunDetection(() => TryAddDimms(settings),
                              () => _stuck,
                              () =>
                              {
-                                 if (!StuckBusCheck.WaitForAnswer(BusAnswers, delay => WaitHandle.WaitAny(wakeups, delay) != 0, Cancelled))
+                                 if (!StuckBusCheck.WaitForAnswer(BusAnswers, delay => WaitHandle.WaitAny(wakeups, delay) != 0, Cancelled, () => stuckFor.Elapsed))
                                      return false;
 
-                                 Console.Error.WriteLine("[lhm] stuck RAM bus answered; detecting RAM");
+                                 if (!answerLogged)
+                                     Console.Error.WriteLine("[lhm] stuck RAM bus answered; detecting RAM");
+
+                                 answerLogged = true;
                                  return true;
                              },
-                             () => RunRetries(() => TryAddDimms(settings),
-                                              () => _hadLockTimeout,
-                                              delay => !_stuck && !token.WaitHandle.WaitOne(delay),
-                                              () => SmbusAccessGuard.WaitUntilFree(token),
-                                              () => _stuck || Cancelled(),
-                                              message => Console.Error.WriteLine(message)));
+                             () =>
+                             {
+                                 RunRetries(() => TryAddDimms(settings),
+                                            () => _hadLockTimeout,
+                                            delay => !_stuck && !token.WaitHandle.WaitOne(delay),
+                                            () => SmbusAccessGuard.WaitUntilFree(token),
+                                            () => _stuck || Cancelled(),
+                                            message => Console.Error.WriteLine(message));
+                                 stuckFor.Restart();
+                                 answerLogged = false;
+                             });
             }
             catch (ObjectDisposedException)
             {

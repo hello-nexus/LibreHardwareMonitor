@@ -16,10 +16,11 @@ namespace LibreHardwareMonitor.Hardware.Memory;
 /// </summary>
 public static class SmbusHealth
 {
-    private static volatile bool _stuck;
+    // The memory group whose check found the bus stuck; only that group can end the verdict.
+    private static object _owner;
 
     /// <summary>True while RAM detection is skipped because every read timed out.</summary>
-    public static bool Stuck => _stuck;
+    public static bool Stuck => Volatile.Read(ref _owner) != null;
 
     /// <summary>Raised on the detection thread once a stuck bus answered and the RAM scan that followed has ended.</summary>
     public static event Action Recovered;
@@ -27,20 +28,24 @@ public static class SmbusHealth
     /// <summary>Checks a stuck bus again now instead of at the next interval; does nothing otherwise.</summary>
     public static void RequestRecheck()
     {
-        if (_stuck)
+        if (Stuck)
             RecheckSignal.Set();
     }
 
     internal static AutoResetEvent RecheckSignal { get; } = new(false);
 
-    internal static void MarkStuck() => _stuck = true;
+    internal static void MarkStuck(object owner) => Volatile.Write(ref _owner, owner);
 
-    /// <summary>Drops the verdict without reporting a recovery, for a group that stops watching the bus.</summary>
-    internal static void Clear() => _stuck = false;
+    internal static bool IsHeldBy(object owner) => ReferenceEquals(Volatile.Read(ref _owner), owner);
 
-    internal static void ReportRecovered()
+    /// <summary>Drops the owner's verdict without reporting a recovery, for a group that stops watching the bus; false when the verdict is not the owner's.</summary>
+    internal static bool Clear(object owner) => ReferenceEquals(Interlocked.CompareExchange(ref _owner, null, owner), owner);
+
+    internal static void ReportRecovered(object owner)
     {
-        _stuck = false;
+        if (!Clear(owner))
+            return;
+
         try
         {
             Recovered?.Invoke();
@@ -149,16 +154,15 @@ internal static class StuckBusCheck
     /// <param name="read">Makes the read; true when the bus answered.</param>
     /// <param name="sleep">Waits the given time or until a recheck is requested; false when cancelled.</param>
     /// <param name="cancelled">Whether detection is ending.</param>
-    internal static bool WaitForAnswer(Func<bool> read, Func<TimeSpan, bool> sleep, Func<bool> cancelled)
+    /// <param name="waited">Time since the bus got stuck.</param>
+    internal static bool WaitForAnswer(Func<bool> read, Func<TimeSpan, bool> sleep, Func<bool> cancelled, Func<TimeSpan> waited)
     {
-        TimeSpan waited = TimeSpan.Zero;
         while (true)
         {
-            TimeSpan delay = waited < RecheckSlowdownAfter ? RecheckInterval : SlowRecheckInterval;
+            TimeSpan delay = waited() < RecheckSlowdownAfter ? RecheckInterval : SlowRecheckInterval;
             if (!sleep(delay) || cancelled())
                 return false;
 
-            waited += delay;
             if (read())
                 return true;
         }

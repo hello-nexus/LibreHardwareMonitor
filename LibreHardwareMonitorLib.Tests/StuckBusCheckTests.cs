@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -27,7 +28,7 @@ public class StuckBusCheckTests : IDisposable
 
     public StuckBusCheckTests()
     {
-        SmbusHealth.Clear();
+        SmbusHealth.MarkStuck(null);
         SmbusHealth.RecheckSignal.Reset();
         SmbusAccessGuard.TestHandle = _lock;
         SmbusHealth.Recovered += OnRecovered;
@@ -38,7 +39,7 @@ public class StuckBusCheckTests : IDisposable
         SmbusHealth.Recovered -= OnRecovered;
         SmbusAccessGuard.TestHandle = null;
         MemoryGroup.DetectionStopped = false;
-        SmbusHealth.Clear();
+        SmbusHealth.MarkStuck(null);
     }
 
     private void OnRecovered() => _recovered++;
@@ -262,8 +263,8 @@ public class StuckBusCheckTests : IDisposable
         var bus = new ScriptedBus(_ => Timeout);
         MemoryGroup closed = Group(bus);
         MemoryGroup stopped = Group(bus);
-        closed.TryAddDimms(_settings);
         stopped.TryAddDimms(_settings);
+        closed.TryAddDimms(_settings);
         int before = bus.Transfers.Count;
 
         closed.Close();
@@ -364,13 +365,15 @@ public class StuckBusCheckTests : IDisposable
     public void Rechecks_every_ten_seconds_for_three_minutes_then_every_minute()
     {
         List<double> delays = [];
+        TimeSpan waited = TimeSpan.Zero;
         int reads = 0;
 
         Assert.True(StuckBusCheck.WaitForAnswer(() => ++reads == 21, delay =>
         {
             delays.Add(delay.TotalSeconds);
+            waited += delay;
             return true;
-        }, () => false));
+        }, () => false, () => waited));
 
         Assert.Equal(Enumerable.Repeat(10.0, 18).Concat([60.0, 60.0, 60.0]), delays);
     }
@@ -378,8 +381,166 @@ public class StuckBusCheckTests : IDisposable
     [Fact]
     public void Waiting_for_an_answer_ends_without_a_read_when_cancelled()
     {
-        Assert.False(StuckBusCheck.WaitForAnswer(() => throw new InvalidOperationException(), _ => false, () => false));
-        Assert.False(StuckBusCheck.WaitForAnswer(() => throw new InvalidOperationException(), _ => true, () => true));
+        Assert.False(StuckBusCheck.WaitForAnswer(() => throw new InvalidOperationException(), _ => false, () => false, () => TimeSpan.Zero));
+        Assert.False(StuckBusCheck.WaitForAnswer(() => throw new InvalidOperationException(), _ => true, () => true, () => TimeSpan.Zero));
+    }
+
+    [Fact]
+    public void A_wait_cut_short_counts_only_the_time_that_passed()
+    {
+        List<double> delays = [];
+        int reads = 0;
+
+        StuckBusCheck.WaitForAnswer(() => ++reads == 30, delay =>
+        {
+            delays.Add(delay.TotalSeconds);
+            return true;
+        }, () => false, () => TimeSpan.FromSeconds(reads));
+
+        Assert.All(delays, d => Assert.Equal(10.0, d));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Close_or_stop_while_the_retry_thread_waits_ends_it_without_a_transfer_or_an_event(bool close)
+    {
+        int status = Timeout;
+        var bus = new ScriptedBus(_ => Volatile.Read(ref status));
+        MemoryGroup group = Group(bus);
+        group.TryAddDimms(_settings);
+        group.StartRetryTask(_settings);
+        WaitForRecheck(bus);
+
+        int before = bus.Transfers.Count;
+        Volatile.Write(ref status, NoDevice);
+        if (close)
+            group.Close();
+        else
+            Assert.True(SmbusAccessGuard.StopDetection(TimeSpan.FromSeconds(5)));
+        SmbusHealth.RecheckSignal.Set();
+
+        Assert.True(group.RetryTask.Wait(TimeSpan.FromSeconds(8)));
+        Assert.Equal(before, bus.Transfers.Count);
+        Assert.Equal(0, _recovered);
+    }
+
+    [Fact]
+    public void A_recheck_that_throws_keeps_the_retry_thread_going()
+    {
+        int throws = 0;
+        int status = Timeout;
+        var bus = new ScriptedBus(_ => Volatile.Read(ref status) is 0 ? throw new InvalidOperationException($"read {++throws}") : status);
+        MemoryGroup group = Group(bus);
+        group.TryAddDimms(_settings);
+        group.StartRetryTask(_settings);
+        try
+        {
+            Volatile.Write(ref status, 0);
+            SmbusHealth.RequestRecheck();
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref throws) > 0, TimeSpan.FromSeconds(8)));
+            Assert.True(SmbusHealth.Stuck);
+
+            Volatile.Write(ref status, NoDevice);
+            SmbusHealth.RequestRecheck();
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref _recovered) == 1, TimeSpan.FromSeconds(8)));
+            Assert.False(SmbusHealth.Stuck);
+        }
+        finally
+        {
+            group.Close();
+        }
+    }
+
+    [Fact]
+    public void A_scan_that_throws_reports_no_recovery_until_one_ends()
+    {
+        var bus = new SwitchBus(new ScriptedBus(_ => Timeout), SpdPageResetTests.Ddr5Bus(0x50));
+        MemoryGroup group = Group(bus);
+        group.TryAddDimms(_settings);
+        bus.Healthy = true;
+        group.HardwareAdded += _ => throw new InvalidOperationException("host");
+
+        WithoutAsserts(() => group.TryAddDimms(_settings));
+        Assert.Equal(0, _recovered);
+        Assert.True(group.Stuck);
+        Assert.True(SmbusHealth.Stuck);
+
+        group.TryAddDimms(_settings);
+        Assert.Equal(1, _recovered);
+        Assert.False(group.Stuck);
+        Assert.False(SmbusHealth.Stuck);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Close_or_stop_during_the_recovery_scan_reports_nothing(bool close)
+    {
+        var bus = new SwitchBus(new ScriptedBus(_ => Timeout), SpdPageResetTests.Ddr5Bus(0x50));
+        MemoryGroup old = Group(bus);
+        MemoryGroup next = Group(new ScriptedBus(_ => Timeout));
+        old.TryAddDimms(_settings);
+        bus.Healthy = true;
+        old.HardwareAdded += _ =>
+        {
+            if (close)
+            {
+                old.Close();
+                next.TryAddDimms(_settings);
+            }
+            else
+            {
+                MemoryGroup.DetectionStopped = true;
+            }
+        };
+
+        old.TryAddDimms(_settings);
+
+        Assert.Equal(0, _recovered);
+        Assert.True(SmbusHealth.Stuck);
+        Assert.Equal(close, SmbusHealth.IsHeldBy(next));
+    }
+
+    [Fact]
+    public void An_old_group_cannot_end_the_verdict_of_a_new_one()
+    {
+        MemoryGroup old = Group(new ScriptedBus(_ => Timeout));
+        MemoryGroup next = Group(new ScriptedBus(_ => Timeout));
+        old.TryAddDimms(_settings);
+        next.TryAddDimms(_settings);
+
+        SmbusHealth.ReportRecovered(old);
+        old.Close();
+        Assert.True(SmbusHealth.Stuck);
+        Assert.Equal(0, _recovered);
+
+        SmbusHealth.ReportRecovered(next);
+        Assert.False(SmbusHealth.Stuck);
+        Assert.Equal(1, _recovered);
+    }
+
+    // Returns once the retry thread has made a read, after which it can only be waiting for the next one.
+    private static void WaitForRecheck(ScriptedBus bus)
+    {
+        int before = bus.Transfers.Count;
+        SmbusHealth.RequestRecheck();
+        Assert.True(SpinWait.SpinUntil(() => bus.Transfers.Count > before, TimeSpan.FromSeconds(8)));
+    }
+
+    // The pass asserts on an exception, which a Debug build turns into a throw of its own.
+    private static void WithoutAsserts(Action action)
+    {
+        TraceListener[] listeners = Trace.Listeners.Cast<TraceListener>().ToArray();
+        Trace.Listeners.Clear();
+        try
+        {
+            action();
+        }
+        finally
+        {
+            Trace.Listeners.AddRange(listeners);
+        }
     }
 
     [Fact]
@@ -388,7 +549,7 @@ public class StuckBusCheckTests : IDisposable
         SmbusHealth.RequestRecheck();
         Assert.False(SmbusHealth.RecheckSignal.WaitOne(0));
 
-        SmbusHealth.MarkStuck();
+        SmbusHealth.MarkStuck(this);
         SmbusHealth.RequestRecheck();
         Assert.True(SmbusHealth.RecheckSignal.WaitOne(0));
     }
