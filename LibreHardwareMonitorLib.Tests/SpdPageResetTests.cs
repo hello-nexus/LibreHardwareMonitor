@@ -164,6 +164,8 @@ public class SpdPageResetTests
         public void Remove(string name) { }
     }
 
+    internal static SMBusInterface Ddr5Bus(byte address) => FakeSmbus.CreateDdr5(address, hasThermalSensor: true, thermalSensorEnabled: true);
+
     private sealed class FakeSmbus : SMBusInterface
     {
         private readonly byte _slotAddress;

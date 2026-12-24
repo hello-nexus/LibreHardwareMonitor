@@ -30,7 +30,10 @@ internal class MemoryGroup : IGroup, IHardwareChanged
     private volatile bool _closing;
     private bool _busesDetected = false;
     private bool _hadLockTimeout = false;
+    private volatile bool _stuck;
+    private bool _busCheckLogged;
     private readonly List<PendingSlot> _pendingSlots = [];
+    private readonly Func<SMBusInterface, bool> _isI801 = StuckBusCheck.IsI801;
 
     public MemoryGroup(ISettings settings)
     {
@@ -55,8 +58,11 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         }
     }
 
-    internal MemoryGroup(ISettings settings, IEnumerable<PendingSlot> preloadedSlots, bool busesDetected = true)
+    internal MemoryGroup(ISettings settings, IEnumerable<PendingSlot> preloadedSlots, bool busesDetected = true, Func<SMBusInterface, bool> isI801 = null)
     {
+        if (isI801 != null)
+            _isI801 = isI801;
+
         _hardware.Add(new VirtualMemory(settings));
         _hardware.Add(new TotalMemory(settings));
         _busesDetected = busesDetected;
@@ -106,6 +112,9 @@ internal class MemoryGroup : IGroup, IHardwareChanged
 
             _hardware = [];
             _disposed = true;
+
+            _stuck = false;
+            SmbusHealth.Clear();
         }
     }
 
@@ -124,8 +133,22 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         return true;
     }
 
+    internal bool Stuck => _stuck;
+
     internal bool TryAddDimms(ISettings settings)
     {
+        bool complete = TryAddDimms(settings, out bool recovered);
+
+        // Outside the lock and after the scan, so a host that rescans the bus on this does not collide with it.
+        if (recovered)
+            SmbusHealth.ReportRecovered();
+
+        return complete;
+    }
+
+    private bool TryAddDimms(ISettings settings, out bool recovered)
+    {
+        recovered = false;
         try
         {
             lock (_lock)
@@ -169,7 +192,15 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                 }
 
                 List<Hardware> additions = [];
-                bool complete = ProbePendingSlots(_pendingSlots, settings, additions, existingDimmCount, out bool hadLockTimeout, () => _closing || _detectionStopped);
+                if (existingDimmCount == 0 && IsBusStuck(settings, additions))
+                {
+                    _hadLockTimeout = false;
+                    _stuck = true;
+                    SmbusHealth.MarkStuck();
+                    return false;
+                }
+
+                bool complete = ProbePendingSlots(_pendingSlots, settings, additions, existingDimmCount, out bool hadLockTimeout, Stopping);
                 _hadLockTimeout = hadLockTimeout;
                 if (additions.Count > 0)
                 {
@@ -178,6 +209,9 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                         HardwareAdded?.Invoke(hardware);
                 }
 
+                // A pass that was cut short or found nothing for want of the lock has not scanned the bus yet.
+                recovered = SmbusHealth.Stuck && !Stopping() && (additions.Count > 0 || !hadLockTimeout);
+                _stuck = false;
                 return complete;
             }
         }
@@ -186,13 +220,80 @@ internal class MemoryGroup : IGroup, IHardwareChanged
             _lastException = ex;
             // A pass that threw failed for its own reason; a stale busy flag would keep the retry loop going.
             _hadLockTimeout = false;
+            _stuck = false;
+            recovered = SmbusHealth.Stuck && !Stopping();
             Debug.Assert(false, "Exception while detecting RAM: " + ex.Message);
         }
 
         return false;
     }
 
-    private void StartRetryTask(ISettings settings)
+    /// <summary>
+    /// True when the I801 bus timed out on every read and no other bus holds a stick. Sticks found while
+    /// looking go to <paramref name="additions" />.
+    /// </summary>
+    private bool IsBusStuck(ISettings settings, List<Hardware> additions)
+    {
+        SMBusInterface bus = null;
+        foreach (PendingSlot slot in _pendingSlots)
+        {
+            if (slot.Bus != null && _isI801(slot.Bus))
+            {
+                bus = slot.Bus;
+                break;
+            }
+        }
+
+        if (bus == null)
+            return false;
+
+        List<StuckBusCheck.Read> reads = [];
+        bool stuck = StuckBusCheck.Run(bus, Stopping, reads, readAll: !_busCheckLogged) == StuckBusCheck.Verdict.Stuck;
+        if (!_busCheckLogged || (stuck && !_stuck))
+        {
+            _busCheckLogged = true;
+            string line = StuckBusCheck.Format(reads, stuck ? StuckBusCheck.Verdict.Stuck : StuckBusCheck.Verdict.NotStuck);
+            if (line != null)
+                Console.Error.WriteLine(line);
+        }
+
+        if (!stuck)
+            return false;
+
+        List<PendingSlot> others = _pendingSlots.FindAll(slot => slot.Bus != bus);
+        if (others.Count == 0)
+            return true;
+
+        ProbePendingSlots(others, settings, additions, 0, out bool othersBusy, Stopping);
+        if (additions.Count == 0)
+            return !othersBusy;
+
+        _pendingSlots.RemoveAll(slot => slot.Bus != bus);
+        _pendingSlots.AddRange(others);
+        return false;
+    }
+
+    private bool Stopping() => _closing || _detectionStopped;
+
+    /// <summary>One read of a stuck bus, under the lock that <see cref="Close" /> and shutdown wait on.</summary>
+    internal bool BusAnswers()
+    {
+        lock (_lock)
+        {
+            if (_disposed || Stopping())
+                return false;
+
+            foreach (PendingSlot slot in _pendingSlots)
+            {
+                if (slot.Bus != null && _isI801(slot.Bus))
+                    return StuckBusCheck.IsAnswer(StuckBusCheck.ReadOnce(slot.Bus, slot.Address));
+            }
+
+            return true;
+        }
+    }
+
+    internal void StartRetryTask(ISettings settings)
     {
         _cancellationTokenSource = new CancellationTokenSource();
         CancellationToken token = _cancellationTokenSource.Token;
@@ -202,18 +303,51 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         {
             try
             {
-                RunRetries(() => TryAddDimms(settings),
-                           () => _hadLockTimeout,
-                           delay => !token.WaitHandle.WaitOne(delay),
-                           () => SmbusAccessGuard.WaitUntilFree(token),
-                           () => token.IsCancellationRequested || _detectionStopped,
-                           message => Console.Error.WriteLine(message));
+                bool Cancelled() => token.IsCancellationRequested || _detectionStopped;
+                WaitHandle[] wakeups = [token.WaitHandle, SmbusHealth.RecheckSignal];
+
+                RunDetection(() => TryAddDimms(settings),
+                             () => _stuck,
+                             () =>
+                             {
+                                 if (!StuckBusCheck.WaitForAnswer(BusAnswers, delay => WaitHandle.WaitAny(wakeups, delay) != 0, Cancelled))
+                                     return false;
+
+                                 Console.Error.WriteLine("[lhm] stuck RAM bus answered; detecting RAM");
+                                 return true;
+                             },
+                             () => RunRetries(() => TryAddDimms(settings),
+                                              () => _hadLockTimeout,
+                                              delay => !_stuck && !token.WaitHandle.WaitOne(delay),
+                                              () => SmbusAccessGuard.WaitUntilFree(token),
+                                              () => _stuck || Cancelled(),
+                                              message => Console.Error.WriteLine(message)));
             }
             catch (ObjectDisposedException)
             {
                 // Closed while waiting.
             }
         }, token, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    }
+
+    /// <summary>Alternates between waiting for a stuck bus to answer and the usual retries, which end early when the bus gets stuck.</summary>
+    internal static void RunDetection(Func<bool> tryAdd, Func<bool> stuck, Func<bool> waitForAnswer, Action runRetries)
+    {
+        while (true)
+        {
+            if (stuck())
+            {
+                if (!waitForAnswer() || tryAdd())
+                    return;
+
+                if (stuck())
+                    continue;
+            }
+
+            runRetries();
+            if (!stuck())
+                return;
+        }
     }
 
     internal const int QuickRetries = 4;
