@@ -5,6 +5,7 @@
 // All Rights Reserved.
 
 using System;
+using System.Diagnostics;
 using System.Linq;
 using System.Text;
 using HidSharp;
@@ -36,20 +37,31 @@ internal static class UsbApi
         EFFICIENCY = 17,
         TEMP = 18,
         FAN_RPM = 19,
-        RUNTIME = 20
+        RUNTIME = 20,
+
+        /// <summary>Connector 1 pin 1; the other pins follow, connector 2 after connector 1.</summary>
+        AMPS_PIN_FIRST = 21
     }
+
+    public const int PinCount = 12;
+
+    private const int TimeoutMs = 250;
+    private const int ReportLength = 65;
+
+    // Report ID, command echo and register echo come before the payload.
+    private const int PayloadOffset = 3;
 
     public static FirmwareInfo FwInfo(HidStream stream)
     {
         if (!Request(stream, new byte[2] { 0xFA, 0x51 }, out byte[] productArr, 1))
             throw new ProtocolError(stream.Device, "Can't read product name");
 
-        static string ArrayToString(byte[] ar)
-        {
-            return Encoding.ASCII.GetString(ar.TakeWhile(x => x != 0).ToArray());
-        }
-
         return new FirmwareInfo { Vendor = "MSI", Product = ArrayToString(productArr) };
+    }
+
+    private static string ArrayToString(byte[] ar)
+    {
+        return Encoding.ASCII.GetString(ar.TakeWhile(x => x != 0).ToArray());
     }
 
     private static float Linear11ToFloat32(ushort val)
@@ -93,6 +105,92 @@ internal static class UsbApi
         info[(int)IndexInfo.RUNTIME] = BitConverter.ToInt32(runtime, 0) / 100;
 
         return info;
+    }
+
+    /// <summary>Wakes a TS model's telemetry and returns its product name.</summary>
+    public static string Handshake(HidStream stream)
+    {
+        if (!TryRequest(stream, 0xFA, 0x51, out byte[] reply))
+            throw new ProtocolError(stream.Device, "Can't read product name");
+
+        return ArrayToString(reply.Skip(PayloadOffset).ToArray());
+    }
+
+    /// <summary>Reads the TS models, whose layout differs from <see cref="InfoList" />. Null when there is no valid reply; a missing runtime is NaN.</summary>
+    public static float[] PinCurrentsInfoList(HidStream stream)
+    {
+        if (!TryRequest(stream, 0x51, 0xE0, out byte[] reply))
+            return null;
+
+        float[] info = new float[(int)IndexInfo.AMPS_PIN_FIRST + PinCount];
+        info[(int)IndexInfo.AMPS_12] = Word(0);
+        info[(int)IndexInfo.AMPS_5] = Word(2);
+        info[(int)IndexInfo.AMPS_3V3] = Word(4);
+
+        for (int pin = 0; pin < PinCount; pin++)
+            info[(int)IndexInfo.AMPS_PIN_FIRST + pin] = Word(6 + (pin * 2));
+
+        info[(int)IndexInfo.PSU_OUT] = Word(30);
+        info[(int)IndexInfo.EFFICIENCY] = Word(32);
+        info[(int)IndexInfo.TEMP] = Word(34);
+        info[(int)IndexInfo.FAN_RPM] = Word(36);
+        info[(int)IndexInfo.VOLTS_12] = Word(38);
+        info[(int)IndexInfo.VOLTS_5] = Word(40);
+        info[(int)IndexInfo.VOLTS_3V3] = Word(42);
+
+        info[(int)IndexInfo.RUNTIME] = TryRequest(stream, 0x51, 0xD1, out byte[] runtime)
+            ? BitConverter.ToUInt32(runtime, PayloadOffset)
+            : float.NaN;
+
+        return info;
+
+        // None of these can be negative, so the mantissa is unsigned here.
+        float Word(int offset)
+        {
+            ushort val = BitConverter.ToUInt16(reply, PayloadOffset + offset);
+            return (val & 0x7ff) * (float)Math.Pow(2, (short)val >> 11);
+        }
+    }
+
+    // Windows hands every open handle all input reports, so replies to other apps polling the same device are skipped here.
+    private static bool TryRequest(HidStream stream, byte command, byte register, out byte[] reply)
+    {
+        byte[] buffer = new byte[ReportLength];
+        buffer[1] = command;
+        buffer[2] = register;
+
+        stream.WriteTimeout = TimeoutMs;
+        Stopwatch elapsed = Stopwatch.StartNew();
+
+        try
+        {
+            stream.Write(buffer);
+
+            int remaining;
+            while ((remaining = TimeoutMs - (int)elapsed.ElapsedMilliseconds) > 0)
+            {
+                stream.ReadTimeout = remaining;
+                reply = stream.Read();
+                if (IsReplyTo(reply, command, register))
+                    return true;
+            }
+        }
+        catch (TimeoutException)
+        {
+            // No reply in time.
+        }
+
+        reply = null;
+        return false;
+    }
+
+    private static bool IsReplyTo(byte[] reply, byte command, byte register)
+    {
+        if (reply.Length != ReportLength || reply[0] != 0 || reply[1] != command || reply[2] != register)
+            return false;
+
+        // A refused read is FE followed only by padding.
+        return reply[PayloadOffset] != 0xFE || reply.Skip(PayloadOffset + 1).Any(x => x != 0);
     }
 
     public struct FirmwareInfo

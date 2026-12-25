@@ -4,7 +4,6 @@
 // All Rights Reserved.
 
 using System.Collections.Generic;
-using System.Linq;
 using System.Text;
 using HidSharp;
 
@@ -12,9 +11,11 @@ namespace LibreHardwareMonitor.Hardware.Psu.Msi;
 
 public class MsiPsuGroup : IGroup
 {
-    private static readonly int[] _productIds =
+    private static readonly Dictionary<int, (string Name, bool HasPinCurrents)> _models = new()
     {
-        0x56d4, // MEG Ai1300P
+        { 0x56d4, ("MEG Ai1300P", false) },
+        { 0xaa6f, ("MPG Ai1300TS", true) },
+        { 0x808c, ("MPG Ai1600TS", true) }
     };
 
     private static readonly ushort _vendorId = 0x0db0;
@@ -30,9 +31,9 @@ public class MsiPsuGroup : IGroup
         _hardware = new List<IHardware>();
         foreach (HidDevice dev in DeviceList.Local.GetHidDevices(_vendorId))
         {
-            if (_productIds.Contains(dev.ProductID))
+            if (_models.TryGetValue(dev.ProductID, out (string Name, bool HasPinCurrents) model))
             {
-                var device = new MsiPsu(dev, settings, _hardware.Count);
+                var device = new MsiPsu(dev, settings, _hardware.Count, model.Name, model.HasPinCurrents);
                 _hardware.Add(device);
                 _report.AppendLine($"Device name: {device.Name}");
                 _report.AppendLine();

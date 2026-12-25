@@ -4,6 +4,7 @@
 // Copyright (C) LibreHardwareMonitor and Contributors.
 // All Rights Reserved.
 
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using HidSharp;
@@ -13,15 +14,26 @@ namespace LibreHardwareMonitor.Hardware.Psu.Msi;
 internal sealed class MsiPsu : Hardware
 {
     private readonly HidDevice _device;
+    private readonly bool _hasPinCurrents;
     private readonly List<PsuSensor> _sensors = [];
+    private bool _initialized;
 
-    public MsiPsu(HidDevice device, ISettings settings, int index)
+    public MsiPsu(HidDevice device, ISettings settings, int index, string modelName, bool hasPinCurrents)
         : base("MSI PSU", new Identifier("psu", "msi", index.ToString()), settings)
     {
         _device = device;
-        using HidStream stream = device.Open();
-        UsbApi.FirmwareInfo fwInfo = UsbApi.FwInfo(stream);
-        Name = $"{fwInfo.Vendor} {fwInfo.Product}";
+        _hasPinCurrents = hasPinCurrents;
+        Name = $"MSI {modelName}";
+
+        try
+        {
+            using HidStream stream = device.Open();
+            Name = $"MSI {Initialize(stream)}";
+        }
+        catch (Exception)
+        {
+            // Another monitoring app can hold up the first reply; Update tries again.
+        }
 
         AddSensors(settings);
     }
@@ -30,9 +42,33 @@ internal sealed class MsiPsu : Hardware
 
     public override void Update()
     {
-        using HidStream stream = _device.Open();
-        float[] info = UsbApi.InfoList(stream);
+        float[] info = null;
+
+        try
+        {
+            using HidStream stream = _device.Open();
+            if (!_initialized)
+                Initialize(stream);
+
+            info = _hasPinCurrents ? UsbApi.PinCurrentsInfoList(stream) : UsbApi.InfoList(stream);
+        }
+        catch (Exception) when (_hasPinCurrents)
+        {
+            // Reported below as sensors without a value.
+        }
+
+        // The power supply answers nothing until the handshake, which it can lose across sleep.
+        if (info == null)
+            _initialized = false;
+
         _sensors.ForEach(s => s.Update(info));
+    }
+
+    private string Initialize(HidStream stream)
+    {
+        string product = _hasPinCurrents ? UsbApi.Handshake(stream) : UsbApi.FwInfo(stream).Product;
+        _initialized = true;
+        return product;
     }
 
     private void AddSensors(ISettings settings)
@@ -54,6 +90,15 @@ internal sealed class MsiPsu : Hardware
         _sensors.Add(new PsuSensor("PSU Efficiency", sensorIndex++, SensorType.Level, this, settings, UsbApi.IndexInfo.EFFICIENCY));
         _sensors.Add(new PsuSensor("PSU Out", sensorIndex++, SensorType.Power, this, settings, UsbApi.IndexInfo.PSU_OUT));
         _sensors.Add(new PsuSensor("Total Runtime", sensorIndex++, SensorType.TimeSpan, this, settings, UsbApi.IndexInfo.RUNTIME, true));
+
+        if (!_hasPinCurrents)
+            return;
+
+        for (int pin = 0; pin < UsbApi.PinCount; pin++)
+        {
+            string name = $"12V-2x6 #{(pin / 6) + 1} Pin {(pin % 6) + 1}";
+            _sensors.Add(new PsuSensor(name, sensorIndex++, SensorType.Current, this, settings, UsbApi.IndexInfo.AMPS_PIN_FIRST + pin));
+        }
     }
 
     private class PsuSensor : Sensor
@@ -69,7 +114,8 @@ internal sealed class MsiPsu : Hardware
 
         public void Update(float[] info)
         {
-            Value = info[(int)_indexInfo];
+            float value = info?[(int)_indexInfo] ?? float.NaN;
+            Value = float.IsNaN(value) ? null : value;
         }
     }
 }
