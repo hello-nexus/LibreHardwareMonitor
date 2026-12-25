@@ -104,8 +104,19 @@ public class MsiPsuTests
         Assert.Equal(250, Value(psu, 9));
     }
 
+    [Fact]
+    public void Ts_slightly_negative_pin_current_stays_small()
+    {
+        // Pin 1 at -1/16 A.
+        MsiPsu psu = TsPsu(TsDevice(TsFanSpinning.Substring(0, 16) + "FFE7" + TsFanSpinning.Substring(20)));
+        psu.Update();
+
+        Assert.Equal(-0.0625f, Value(psu, 11));
+    }
+
     [Theory]
     [InlineData("51E0FE")] // refused
+    [InlineData("51E0")] // blank
     [InlineData("51FE")] // refused, no register echo
     [InlineData("00FE")] // no handshake yet
     [InlineData("51E100")] // another register

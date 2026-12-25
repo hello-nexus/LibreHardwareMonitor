@@ -138,17 +138,21 @@ internal static class UsbApi
         info[(int)IndexInfo.VOLTS_5] = Word(40);
         info[(int)IndexInfo.VOLTS_3V3] = Word(42);
 
+        // A running PC always has +12V, so a blank report is not a reading.
+        if (info[(int)IndexInfo.VOLTS_12] <= 0)
+            return null;
+
         info[(int)IndexInfo.RUNTIME] = TryRequest(stream, 0x51, 0xD1, out byte[] runtime)
             ? BitConverter.ToUInt32(runtime, PayloadOffset)
             : float.NaN;
 
         return info;
 
-        // None of these can be negative, so the mantissa is unsigned here.
+        // Linear11ToFloat32 never sign-extends the mantissa, which would turn a slightly negative pin current into 128 A.
         float Word(int offset)
         {
-            ushort val = BitConverter.ToUInt16(reply, PayloadOffset + offset);
-            return (val & 0x7ff) * (float)Math.Pow(2, (short)val >> 11);
+            short val = BitConverter.ToInt16(reply, PayloadOffset + offset);
+            return ((short)(val << 5) >> 5) * (float)Math.Pow(2, val >> 11);
         }
     }
 
