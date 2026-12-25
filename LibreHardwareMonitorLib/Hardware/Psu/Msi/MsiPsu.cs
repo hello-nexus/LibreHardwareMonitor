@@ -13,10 +13,10 @@ namespace LibreHardwareMonitor.Hardware.Psu.Msi;
 
 internal sealed class MsiPsu : Hardware
 {
-    private readonly HidDevice _device;
     private readonly bool _hasPinCurrents;
     private readonly List<PsuSensor> _sensors = [];
-    private bool _initialized;
+    private volatile HidDevice _device;
+    private HidDevice _initializedDevice;
 
     public MsiPsu(HidDevice device, ISettings settings, int index, string modelName, bool hasPinCurrents)
         : base("MSI PSU", new Identifier("psu", "msi", index.ToString()), settings)
@@ -28,7 +28,7 @@ internal sealed class MsiPsu : Hardware
         try
         {
             using HidStream stream = device.Open();
-            Name = $"MSI {Initialize(stream)}";
+            Name = $"MSI {Initialize(device, stream)}";
         }
         catch (Exception)
         {
@@ -40,15 +40,23 @@ internal sealed class MsiPsu : Hardware
 
     public override HardwareType HardwareType => HardwareType.Psu;
 
+    /// <summary>The device being read. Set again when the power supply returns under another path; the next update then repeats the handshake.</summary>
+    internal HidDevice Device
+    {
+        get { return _device; }
+        set { _device = value; }
+    }
+
     public override void Update()
     {
         float[] info = null;
+        HidDevice device = _device;
 
         try
         {
-            using HidStream stream = _device.Open();
-            if (!_initialized)
-                Initialize(stream);
+            using HidStream stream = device.Open();
+            if (_initializedDevice != device)
+                Initialize(device, stream);
 
             info = _hasPinCurrents ? UsbApi.PinCurrentsInfoList(stream) : UsbApi.InfoList(stream);
         }
@@ -59,15 +67,15 @@ internal sealed class MsiPsu : Hardware
 
         // The power supply answers nothing until the handshake, which it can lose across sleep.
         if (info == null)
-            _initialized = false;
+            _initializedDevice = null;
 
         _sensors.ForEach(s => s.Update(info));
     }
 
-    private string Initialize(HidStream stream)
+    private string Initialize(HidDevice device, HidStream stream)
     {
         string product = _hasPinCurrents ? UsbApi.Handshake(stream) : UsbApi.FwInfo(stream).Product;
-        _initialized = true;
+        _initializedDevice = device;
         return product;
     }
 

@@ -9,7 +9,7 @@ using Xunit;
 
 namespace LibreHardwareMonitorLib.Tests;
 
-public class MsiPsuTests
+public partial class MsiPsuTests
 {
     [Fact]
     public void Meg_sensors_and_decoding_are_unchanged()
@@ -202,19 +202,24 @@ public class MsiPsuTests
         public void Remove(string name) { }
     }
 
-    private sealed class FakeDevice(int productId, Dictionary<string, string> replies) : HidDevice
+    private sealed class FakeDevice(int productId, Dictionary<string, string> replies, string path = "fake") : HidDevice
     {
         public Dictionary<string, string> Replies { get; } = replies;
         public List<string> Sent { get; } = new();
         public override int ProductID => productId;
         public override int VendorID => 0x0db0;
         public override int ReleaseNumberBcd => 0;
-        public override string DevicePath => "fake";
+        public Action Opening { get; set; }
+        public override string DevicePath => path;
         public override string GetFileSystemName() => "fake";
         public override int GetMaxInputReportLength() => 65;
         public override int GetMaxOutputReportLength() => 65;
         public override int GetMaxFeatureReportLength() => 0;
-        protected override DeviceStream OpenDeviceDirectly(OpenConfiguration openConfig) => new FakeStream(this);
+        protected override DeviceStream OpenDeviceDirectly(OpenConfiguration openConfig)
+        {
+            Opening?.Invoke();
+            return new FakeStream(this);
+        }
     }
 
     private sealed class FakeStream(FakeDevice device) : HidStream(device)
