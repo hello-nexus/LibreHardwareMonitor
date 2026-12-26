@@ -13,6 +13,11 @@ namespace LibreHardwareMonitor.Hardware.Memory;
 public interface ISpdDimmStatus
 {
     bool LastReadTimedOut { get; }
+
+    /// <summary>
+    /// True while a sensor that has given a temperature before fails to read; its value is the last good one meanwhile.
+    /// </summary>
+    bool LastReadFailed { get; }
 }
 
 /// <summary>
