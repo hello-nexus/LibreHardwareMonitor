@@ -12,6 +12,7 @@ public class MemoryRedetectTests : IDisposable
     public void Dispose()
     {
         SmbusAccessGuard.TestHandle = null;
+        MemoryGroup.DetectionStopped = false;
         SmbusAccessGuard.WaitSlice = TimeSpan.FromSeconds(5);
     }
 
@@ -215,6 +216,48 @@ public class MemoryRedetectTests : IDisposable
         Assert.False(MemoryGroup.ProbePendingSlots(slots, new NullSettings(), additions, 0, out _, () => true));
         Assert.Empty(additions);
         Assert.Equal(2, slots.Count);
+    }
+
+    [Fact]
+    public void Stopped_detection_never_takes_the_lock_again()
+    {
+        var handle = new StepMutexHandle(busyWaits: 0);
+        SmbusAccessGuard.TestHandle = handle;
+        var settings = new NullSettings();
+        var group = new MemoryGroup(settings, [new(null, 0x50)], busesDetected: false);
+
+        Assert.True(SmbusAccessGuard.StopDetection(TimeSpan.Zero));
+
+        Assert.False(group.TryAddDimms(settings));
+        Assert.Equal(0, handle.Waits);
+    }
+
+    [Fact]
+    public void Stopping_detection_waits_for_the_slot_in_progress_and_leaves_the_rest_unprobed()
+    {
+        using var inSlot = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var handle = new StepMutexHandle(busyWaits: int.MaxValue)
+        {
+            OnWait = _ =>
+            {
+                inSlot.Set();
+                release.Wait(TimeSpan.FromSeconds(10));
+            },
+        };
+        SmbusAccessGuard.TestHandle = handle;
+        var settings = new NullSettings();
+        var group = new MemoryGroup(settings, [new(null, 0x50), new(null, 0x51)]);
+        var pass = new Thread(() => group.TryAddDimms(settings)) { IsBackground = true };
+        pass.Start();
+        Assert.True(inSlot.Wait(TimeSpan.FromSeconds(10)));
+
+        Assert.False(SmbusAccessGuard.StopDetection(TimeSpan.Zero));
+        release.Set();
+        Assert.True(SmbusAccessGuard.StopDetection(TimeSpan.FromSeconds(10)));
+
+        Assert.True(pass.Join(TimeSpan.FromSeconds(10)));
+        Assert.Equal(1, handle.Waits);
     }
 
     private sealed class NullSettings : LibreHardwareMonitor.Hardware.ISettings

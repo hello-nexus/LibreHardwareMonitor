@@ -13,6 +13,8 @@ internal class SpdThermalSensor(string name, int index, SensorType sensorType, H
 {
     public bool LastReadTimedOut { get; private set; }
 
+    public bool LastReadFailed { get; private set; }
+
     public bool UpdateSensor()
     {
         if (!SmbusAccessGuard.TryRun(() => thermalSensor.UpdateTemperature(), out bool updated))
@@ -23,8 +25,13 @@ internal class SpdThermalSensor(string name, int index, SensorType sensorType, H
 
         LastReadTimedOut = false;
         if (!updated)
+        {
+            // A sensor that never read, such as one switched off, has no reading to lose.
+            LastReadFailed = Value.HasValue;
             return false;
+        }
 
+        LastReadFailed = false;
         Value = thermalSensor.Temperature;
 
         return true;

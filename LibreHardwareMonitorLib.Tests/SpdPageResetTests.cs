@@ -164,6 +164,50 @@ public class SpdPageResetTests
         public void Remove(string name) { }
     }
 
+    [Theory]
+    [InlineData(-6)]
+    [InlineData(-110)]
+    public void A_failed_temperature_read_is_reported_until_the_next_good_read(int status)
+    {
+        var bus = FakeSmbus.CreateDdr5(Slot0Address, hasThermalSensor: true, thermalSensorEnabled: true);
+        var dimm = MemoryGroup.CreateDimmMemory(bus, Slot0Address, new SPDDetector(bus, Slot0Address).Accessor, new NullSettings());
+        var temperature = dimm.Sensors.Single(x => x.SensorType == SensorType.Temperature && x.Index == 0);
+        dimm.Update();
+        Assert.Equal(40f, temperature.Value);
+        Assert.False(dimm.LastReadFailed);
+
+        bus.TemperatureStatus = status;
+        for (int i = 0; i < 2; i++)
+        {
+            dimm.Update();
+            Assert.Equal(40f, temperature.Value);
+            Assert.True(dimm.LastReadFailed);
+            Assert.False(dimm.LastReadTimedOut);
+        }
+
+        bus.TemperatureStatus = null;
+        dimm.Update();
+        Assert.Equal(40f, temperature.Value);
+        Assert.False(dimm.LastReadFailed);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void A_stick_that_never_gave_a_temperature_reports_no_failed_read(bool hasThermalSensor, bool thermalSensorEnabled)
+    {
+        var bus = FakeSmbus.CreateDdr5(Slot0Address, hasThermalSensor, thermalSensorEnabled);
+        bus.TemperatureStatus = -6;
+        var dimm = MemoryGroup.CreateDimmMemory(bus, Slot0Address, new SPDDetector(bus, Slot0Address).Accessor, new NullSettings());
+
+        for (int i = 0; i < 3; i++)
+            dimm.Update();
+
+        Assert.False(dimm.LastReadFailed);
+        Assert.DoesNotContain(dimm.Sensors, x => x.SensorType == SensorType.Temperature && x.Index == 0 && x.Value != null);
+    }
+
     private sealed class FakeSmbus : SMBusInterface
     {
         private readonly byte _slotAddress;
@@ -180,6 +224,7 @@ public class SpdPageResetTests
         public int Mr11Page0WriteAttempts { get; private set; }
         public int FailMr11Page0WritesRemaining { get; set; }
         public int? ThrowOnEepromOffset { get; set; }
+        public int? TemperatureStatus { get; set; }
         public int TotalPageWrites => ByteDataPageWrites + ProcCallPageWrites + Spa0Writes;
 
         private FakeSmbus(byte slotAddress, bool isDdr5, bool hasWriteProtection)
@@ -247,6 +292,9 @@ public class SpdPageResetTests
 
         protected override int I2CSMBusXfer(byte addr, byte read_write, byte command, int size, SMBusData data)
         {
+            if (command == 49 && read_write == I2CConstants.I2C_SMBUS_READ && TemperatureStatus is { } status)
+                return status;
+
             if (!_isDdr5)
                 return HandleDdr4(addr, read_write, command, size, data);
 

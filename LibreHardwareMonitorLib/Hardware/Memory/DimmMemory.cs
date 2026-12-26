@@ -54,6 +54,8 @@ internal sealed class DimmMemory : Hardware, ISpdDimmStatus
 
     public bool LastReadTimedOut => _thermalSensor?.LastReadTimedOut ?? false;
 
+    public bool LastReadFailed => _thermalSensor?.LastReadFailed ?? false;
+
     public override void Update()
     {
         _thermalSensor?.UpdateSensor();
