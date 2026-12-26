@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Threading;
+using RAMSPDToolkit.SPD;
 
 namespace LibreHardwareMonitor.Hardware.Memory;
 
@@ -31,12 +32,14 @@ public static class SmbusAccessGuard
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromMilliseconds(1500);
 
     private static readonly object InitLock = new();
+    private static readonly object FreeWaitLock = new();
     private static bool _initAttempted;
     private static ISmbusMutexHandle _realHandle;
 
     internal interface ISmbusMutexHandle
     {
-        bool TryWait(TimeSpan timeout, out bool wasAbandoned);
+        // A signaled stop handle wins over a free lock: false, and the lock is not taken.
+        bool TryWait(TimeSpan timeout, out bool wasAbandoned, params WaitHandle[] stops);
 
         void Release();
     }
@@ -58,7 +61,30 @@ public static class SmbusAccessGuard
         }, out _, timeout);
     }
 
-    public static bool TryRun<T>(Func<T> func, out T result, TimeSpan? timeout = null)
+    public static bool TryRun<T>(Func<T> func, out T result, TimeSpan? timeout = null) => TryRun(func, out result, timeout, []);
+
+    /// <summary>
+    /// One hold of the lock for RAM detection. After <see cref="StopDetection"/> it is refused, also while it waits
+    /// for the lock, and SPD reads inside it end with an <see cref="OperationCanceledException"/>.
+    /// </summary>
+    internal static bool TryRunDetection<T>(Func<T> func, out T result)
+    {
+        result = default;
+        if (MemoryGroup.DetectionStopped)
+            return false;
+
+        SPDAccessor.StopsReads = true;
+        try
+        {
+            return TryRun(func, out result, null, MemoryGroup.DetectionStop);
+        }
+        finally
+        {
+            SPDAccessor.StopsReads = false;
+        }
+    }
+
+    private static bool TryRun<T>(Func<T> func, out T result, TimeSpan? timeout, params WaitHandle[] stops)
     {
         result = default;
         ISmbusMutexHandle handle = ResolveHandle();
@@ -71,7 +97,7 @@ public static class SmbusAccessGuard
             return true;
         }
 
-        if (!handle.TryWait(timeout ?? DefaultTimeout, out _))
+        if (!handle.TryWait(timeout ?? DefaultTimeout, out _, stops))
             return false;
 
         try
@@ -87,17 +113,28 @@ public static class SmbusAccessGuard
 
     /// <summary>
     /// Stops RAM detection in this process for good, for a host about to exit: no slot is probed after this.
-    /// Waits up to <paramref name="timeout"/> for a pass in progress; true when none is left running.
+    /// Waits up to <paramref name="timeout"/> for a pass or a wait for the lock in progress; true when
+    /// detection no longer owns the lock and cannot take it again.
     /// </summary>
     public static bool StopDetection(TimeSpan timeout)
     {
         MemoryGroup.DetectionStopped = true;
-        return MemoryGroup.WaitForDetectionPass(timeout);
+        var elapsed = Stopwatch.StartNew();
+        if (!MemoryGroup.WaitForDetectionPass(timeout))
+            return false;
+
+        TimeSpan remaining = timeout - elapsed.Elapsed;
+        if (!Monitor.TryEnter(FreeWaitLock, remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero))
+            return false;
+
+        Monitor.Exit(FreeWaitLock);
+        return true;
     }
 
     /// <summary>
     /// Blocks until the SMBus lock can be taken, releases it at once and returns true; false when
-    /// cancelled or when there is no lock to wait on. Wakes as soon as the lock frees up.
+    /// cancelled, when detection is stopped or when there is no lock to wait on. Wakes as soon as the
+    /// lock frees up.
     /// </summary>
     internal static bool WaitUntilFree(CancellationToken token)
     {
@@ -105,19 +142,23 @@ public static class SmbusAccessGuard
         if (handle == null)
             return false;
 
-        while (!token.IsCancellationRequested)
+        // Held until the release, so StopDetection sees the lock let go.
+        lock (FreeWaitLock)
         {
-            if (handle.TryWait(WaitSlice, out _))
+            while (!token.IsCancellationRequested && !MemoryGroup.DetectionStopped)
             {
-                handle.Release();
-                return !token.IsCancellationRequested;
+                if (handle.TryWait(WaitSlice, out _, MemoryGroup.DetectionStop, token.WaitHandle))
+                {
+                    handle.Release();
+                    return !token.IsCancellationRequested;
+                }
             }
         }
 
         return false;
     }
 
-    // Upper bound on how late a cancellation is noticed while the lock stays busy.
+    // Longest single wait on the lock while it stays busy.
     internal static TimeSpan WaitSlice { get; set; } = TimeSpan.FromSeconds(5);
 
     private static ISmbusMutexHandle ResolveHandle()
@@ -200,12 +241,12 @@ public static class SmbusAccessGuard
 
     private sealed class RealSmbusMutexHandle(Mutex mutex) : ISmbusMutexHandle
     {
-        public bool TryWait(TimeSpan timeout, out bool wasAbandoned)
+        public bool TryWait(TimeSpan timeout, out bool wasAbandoned, params WaitHandle[] stops)
         {
             wasAbandoned = false;
             try
             {
-                return mutex.WaitOne(timeout);
+                return WaitHandle.WaitAny([.. stops, mutex], timeout) == stops.Length;
             }
             catch (AbandonedMutexException)
             {

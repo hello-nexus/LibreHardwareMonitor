@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using LibreHardwareMonitor.Hardware;
 using LibreHardwareMonitor.Hardware.Memory;
 using RAMSPDToolkit.I2CSMBus;
@@ -12,9 +13,15 @@ using Xunit;
 namespace LibreHardwareMonitorLib.Tests;
 
 [Collection("SmbusAccessGuard")]
-public class SpdPageResetTests
+public class SpdPageResetTests : IDisposable
 {
     private const byte Slot0Address = 0x50;
+
+    public void Dispose()
+    {
+        SmbusAccessGuard.TestHandle = null;
+        MemoryGroup.DetectionStopped = false;
+    }
 
     [Fact]
     public void Ddr5_detection_restores_page_0_and_preserves_name_id_capacity_and_polling()
@@ -156,6 +163,199 @@ public class SpdPageResetTests
         Assert.Equal(0, bus.CurrentPage);
     }
 
+    [Fact]
+    public void Ddr4_transient_page_write_failure_retries_and_restores_page_0()
+    {
+        var bus = FakeSmbus.CreateDdr4(Slot0Address);
+        var detector = new SPDDetector(bus, Slot0Address);
+        bus.OnTransfer = _ =>
+        {
+            if (bus.CurrentPage == 1 && bus.FailSpa0WritesRemaining < 0)
+                bus.FailSpa0WritesRemaining = 6;
+        };
+
+        MemoryGroup.CreateDimmMemory(bus, Slot0Address, detector.Accessor, new NullSettings());
+
+        Assert.Equal(0, bus.FailSpa0WritesRemaining);
+        Assert.Equal(0, bus.CurrentPage);
+    }
+
+    public enum Stick { Ddr4, Ddr5, Ddr5WriteProtected }
+
+    private static FakeSmbus Create(Stick stick) => stick == Stick.Ddr4
+        ? FakeSmbus.CreateDdr4(Slot0Address)
+        : FakeSmbus.CreateDdr5(Slot0Address, hasThermalSensor: true, thermalSensorEnabled: true, hasWriteProtection: stick == Stick.Ddr5WriteProtected);
+
+    // Runs one detection pass over the stick and the empty slot after it, with every lock release checked.
+    private static (MemoryGroup Group, PageCheckingHandle Lock) Detect(FakeSmbus bus, Action<int> onTransfer)
+    {
+        var handle = new PageCheckingHandle(bus);
+        SmbusAccessGuard.TestHandle = handle;
+        MemoryGroup.DetectionStopped = false;
+        bus.OnTransfer = onTransfer;
+        var settings = new NullSettings();
+        var group = new MemoryGroup(settings, [new(bus, Slot0Address), new(bus, Slot0Address + 1)]);
+        group.TryAddDimms(settings);
+        // The finalizer of a discarded reader also touches its bus.
+        bus.OnTransfer = null;
+        return (group, handle);
+    }
+
+    private static bool FoundStick(MemoryGroup group) => group.Hardware.OfType<DimmMemory>().Any();
+
+    [Theory]
+    [InlineData(Stick.Ddr4)]
+    [InlineData(Stick.Ddr5)]
+    public void Stopping_detection_at_any_transfer_lets_go_of_the_lock_on_page_0(Stick stick)
+    {
+        var whole = Create(stick);
+        Assert.True(FoundStick(Detect(whole, null).Group));
+        int stickTransfers = whole.TransfersToAddress(Slot0Address);
+
+        for (int stopAt = 1; stopAt <= whole.Transfers; stopAt++)
+        {
+            var bus = Create(stick);
+            int onOtherPage = -1;
+            (_, PageCheckingHandle handle) = Detect(bus, n =>
+            {
+                if (n != stopAt)
+                    return;
+
+                MemoryGroup.DetectionStopped = true;
+                onOtherPage = bus.CurrentPage;
+            });
+
+            Assert.True(handle.Waits > 0 && handle.Waits == handle.Releases, $"lock kept, stopped at transfer {stopAt}");
+            Assert.True(handle.ReleasedOffPage0 == 0 && bus.CurrentPage == 0, $"page {bus.CurrentPage}, stopped at transfer {stopAt}");
+            Assert.True(bus.Transfers - stopAt <= 8, $"{bus.Transfers - stopAt} more transfers, stopped at transfer {stopAt} on page {onOtherPage}");
+        }
+
+        Assert.True(stickTransfers > 40);
+    }
+
+    [Theory]
+    [InlineData(Stick.Ddr4)]
+    [InlineData(Stick.Ddr5)]
+    public void Stopping_detection_before_the_second_part_never_leaves_page_0(Stick stick)
+    {
+        var bus = Create(stick);
+        PageCheckingHandle handle = null;
+        SmbusAccessGuard.TestHandle = handle = new PageCheckingHandle(bus) { OnRelease = _ => MemoryGroup.DetectionStopped = true };
+        var settings = new NullSettings();
+        var group = new MemoryGroup(settings, [new(bus, Slot0Address)]);
+
+        group.TryAddDimms(settings);
+
+        Assert.False(FoundStick(group));
+        Assert.Equal(1, handle.Releases);
+        Assert.DoesNotContain(bus.VisitedPages, page => page != 0);
+    }
+
+    [Theory]
+    [InlineData(Stick.Ddr4)]
+    [InlineData(Stick.Ddr5)]
+    public void Stopping_detection_inside_the_first_part_ends_it_at_the_next_read(Stick stick)
+    {
+        var bus = Create(stick);
+        (MemoryGroup group, PageCheckingHandle handle) = Detect(bus, n => { if (n == 20) MemoryGroup.DetectionStopped = true; });
+
+        Assert.False(FoundStick(group));
+        Assert.Equal(1, handle.Releases);
+        Assert.True(bus.Transfers <= 22, $"{bus.Transfers} transfers");
+        Assert.DoesNotContain(bus.VisitedPages, page => page != 0);
+    }
+
+    [Theory]
+    [InlineData(Stick.Ddr4)]
+    [InlineData(Stick.Ddr5)]
+    [InlineData(Stick.Ddr5WriteProtected)]
+    public void Stopping_detection_inside_the_second_part_restores_page_0_before_the_lock_is_free(Stick stick)
+    {
+        var bus = Create(stick);
+        (MemoryGroup group, PageCheckingHandle handle) = Detect(bus, _ => { if (bus.CurrentPage != 0) MemoryGroup.DetectionStopped = true; });
+
+        Assert.False(FoundStick(group));
+        Assert.Contains(bus.VisitedPages, page => page != 0);
+        Assert.Equal(2, handle.Releases);
+        Assert.Equal(0, handle.ReleasedOffPage0);
+        Assert.Equal(0, bus.CurrentPage);
+    }
+
+    [Theory]
+    [InlineData(Stick.Ddr4)]
+    [InlineData(Stick.Ddr5)]
+    public void Stopping_detection_once_the_second_part_holds_the_lock_still_never_leaves_page_0(Stick stick)
+    {
+        var bus = Create(stick);
+        SmbusAccessGuard.TestHandle = new PageCheckingHandle(bus) { OnTaken = n => MemoryGroup.DetectionStopped = n == 2 };
+        var settings = new NullSettings();
+        var group = new MemoryGroup(settings, [new(bus, Slot0Address)]);
+
+        group.TryAddDimms(settings);
+
+        Assert.True(MemoryGroup.DetectionStopped);
+        Assert.False(FoundStick(group));
+        Assert.DoesNotContain(bus.VisitedPages, page => page != 0);
+    }
+
+    [Fact]
+    public void Stopping_detection_ends_a_read_that_keeps_retrying_a_busy_bus()
+    {
+        var bus = Create(Stick.Ddr5);
+        (_, PageCheckingHandle handle) = Detect(bus, n =>
+        {
+            if (n == 10)
+                bus.BusyStatus = -16;
+            if (n == 12)
+                MemoryGroup.DetectionStopped = true;
+        });
+
+        Assert.Equal(12, bus.Transfers);
+        Assert.Equal(1, handle.Releases);
+    }
+
+    [Fact]
+    public void Stopping_detection_leaves_temperature_reads_working()
+    {
+        var bus = Create(Stick.Ddr5);
+        (MemoryGroup group, _) = Detect(bus, null);
+        DimmMemory dimm = group.Hardware.OfType<DimmMemory>().Single();
+        MemoryGroup.DetectionStopped = true;
+
+        dimm.Update();
+
+        Assert.Equal(40f, dimm.Sensors.Single(x => x.SensorType == SensorType.Temperature && x.Index == 0).Value);
+        Assert.False(dimm.LastReadFailed);
+    }
+
+    private sealed class PageCheckingHandle(FakeSmbus bus) : SmbusAccessGuard.ISmbusMutexHandle
+    {
+        public int Waits { get; private set; }
+        public int Releases { get; private set; }
+        public int ReleasedOffPage0 { get; private set; }
+        public Action<int> OnRelease { get; init; }
+        public Action<int> OnTaken { get; init; }
+
+        public bool TryWait(TimeSpan timeout, out bool wasAbandoned, params WaitHandle[] stops)
+        {
+            wasAbandoned = false;
+            if (stops.Any(stop => stop.WaitOne(0)))
+                return false;
+
+            Waits++;
+            OnTaken?.Invoke(Waits);
+            return true;
+        }
+
+        public void Release()
+        {
+            Releases++;
+            if (bus.CurrentPage != 0)
+                ReleasedOffPage0++;
+            OnRelease?.Invoke(Releases);
+        }
+    }
+
     private sealed class NullSettings : ISettings
     {
         public bool Contains(string name) => false;
@@ -225,6 +425,12 @@ public class SpdPageResetTests
         public int FailMr11Page0WritesRemaining { get; set; }
         public int? ThrowOnEepromOffset { get; set; }
         public int? TemperatureStatus { get; set; }
+        public int? BusyStatus { get; set; }
+        public int FailSpa0WritesRemaining { get; set; } = -1;
+        public Action<int> OnTransfer { get; set; }
+        public int Transfers { get; private set; }
+        private readonly Dictionary<byte, int> _transfersByAddress = [];
+        public int TransfersToAddress(byte address) => _transfersByAddress.GetValueOrDefault(address);
         public int TotalPageWrites => ByteDataPageWrites + ProcCallPageWrites + Spa0Writes;
 
         private FakeSmbus(byte slotAddress, bool isDdr5, bool hasWriteProtection)
@@ -292,6 +498,12 @@ public class SpdPageResetTests
 
         protected override int I2CSMBusXfer(byte addr, byte read_write, byte command, int size, SMBusData data)
         {
+            Transfers++;
+            _transfersByAddress[addr] = TransfersToAddress(addr) + 1;
+            OnTransfer?.Invoke(Transfers);
+            if (BusyStatus is { } busy)
+                return busy;
+
             if (command == 49 && read_write == I2CConstants.I2C_SMBUS_READ && TemperatureStatus is { } status)
                 return status;
 
@@ -379,6 +591,12 @@ public class SpdPageResetTests
             {
                 if (read_write == I2CConstants.I2C_SMBUS_WRITE)
                 {
+                    if (FailSpa0WritesRemaining > 0)
+                    {
+                        FailSpa0WritesRemaining--;
+                        return -16;
+                    }
+
                     CurrentPage = 0;
                     Spa0Writes++;
                     VisitedPages.Add(0);
