@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
-    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings><Nullable>disable</Nullable>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
     <NoWarn>$(NoWarn);CA1416</NoWarn>
@@ -16,4 +16,6 @@
   <ItemGroup>
     <ProjectReference Include="..\LibreHardwareMonitorLib\LibreHardwareMonitorLib.csproj" />
   </ItemGroup>
+  <!-- Build with -p:NexusServiceDir=<nexus-service checkout>. -->
+  <ItemGroup><Compile Include="$(NexusServiceDir)/src/Sensors/SpdReadPolicy.cs" Link="SpdReadPolicy.cs" /></ItemGroup>
 </Project>

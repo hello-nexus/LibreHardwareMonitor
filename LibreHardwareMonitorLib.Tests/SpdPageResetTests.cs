@@ -164,6 +164,79 @@ public class SpdPageResetTests
         public void Remove(string name) { }
     }
 
+    // Failing on purpose: open RAM page faults. A fix needs a DDR5 kit with a hub on a nonzero page and a DDR4 kit to test on.
+    private sealed class Adapter(SMBusInterface bus) : Nexus.Service.Sensors.ISpdBus
+    {
+        public int ReadByte(byte address, byte register) => bus.i2c_smbus_read_byte_data(address, register);
+        public bool ResetDdr5Page(byte address) => RAMSPDToolkit.SPD.DDR5Accessor.IsAvailable(bus, address);
+        public void SelectDdr4Page0() => bus.i2c_smbus_write_byte_data(0x36, 0, byte.MaxValue);
+    }
+
+    private static int FinalReset(SMBusInterface bus) => Nexus.Service.Sensors.SpdPageReset.Run([new Adapter(bus)], [Slot0Address], () => false);
+
+    [Fact]
+    public void Unreadable_page_is_not_counted_as_reset()
+    {
+        var bus = FakeSmbus.CreateDdr5(Slot0Address, hasThermalSensor: true, thermalSensorEnabled: true);
+        bus.i2c_smbus_write_byte_data(Slot0Address, 11, 4);
+        bus.Writes.Clear();
+        bus.Fault = (a, rw, reg) => rw == I2CConstants.I2C_SMBUS_READ && reg == 11 ? -110 : null;
+        int count = FinalReset(bus);
+        Assert.True(bus.CurrentPage == 0 || count == 0, $"counted {count}, hub is on page {bus.CurrentPage}, writes {bus.Writes.Count}");
+    }
+
+    [Fact]
+    public void Failed_ddr4_broadcast_is_not_counted_as_reset()
+    {
+        var bus = FakeSmbus.CreateDdr4(Slot0Address);
+        bus.i2c_smbus_write_byte_data(0x37, 0, 0xFF);
+        bus.Fault = (a, rw, reg) => a == 0x36 ? -6 : null;
+        int count = FinalReset(bus);
+        Assert.True(bus.CurrentPage == 0 || count == 0, $"counted {count}, bus is on page {bus.CurrentPage}");
+    }
+
+    [Fact]
+    public void Hub_that_hides_its_identity_on_a_nonzero_page_is_reset()
+    {
+        var bus = FakeSmbus.CreateDdr5(Slot0Address, hasThermalSensor: true, thermalSensorEnabled: true);
+        bus.i2c_smbus_write_byte_data(Slot0Address, 11, 4);
+        bus.Fault = (a, rw, reg) => a == 0x36 ? -6 : rw == I2CConstants.I2C_SMBUS_READ && reg <= 4 && bus.CurrentPage != 0 ? -6 : null;
+        int unreadable = FinalReset(bus);
+        Assert.True(bus.CurrentPage == 0, $"identity unreadable: counted {unreadable}, hub stays on page {bus.CurrentPage}");
+    }
+
+    [Fact]
+    public void Hub_that_reads_zero_identity_is_not_counted_as_ddr4()
+    {
+        var bus = FakeSmbus.CreateDdr5(Slot0Address, hasThermalSensor: true, thermalSensorEnabled: true);
+        bus.i2c_smbus_write_byte_data(Slot0Address, 11, 4);
+        bus.ZeroIdentityOffPage0 = true;
+        bus.Fault = (a, rw, reg) => a == 0x36 ? -6 : null;
+        int count = FinalReset(bus);
+        Assert.True(bus.CurrentPage == 0 || count == 0, $"counted {count}, hub is on page {bus.CurrentPage}");
+    }
+
+    [Fact]
+    public void No_write_to_offset_11_of_an_unidentified_stick()
+    {
+        var bus = FakeSmbus.CreateDdr4(Slot0Address);
+        // A DDR4 stick: byte 11 is 0x03 (1.2 V) on every stick. Only that byte is readable, the identity reads fail.
+        bus.SetEeprom(0, 0x23); bus.SetEeprom(1, 0x11); bus.SetEeprom(11, 0x03);
+        bus.Fault = (a, rw, reg) => a == Slot0Address && rw == I2CConstants.I2C_SMBUS_READ && reg != 11 ? -6 : null;
+        _ = new SPDDetector(bus, Slot0Address);
+        Assert.True(!bus.Writes.Contains((Slot0Address, 11)), "writes to offset 11: " + bus.Writes.Count(w => w == (Slot0Address, (byte)11)));
+    }
+
+    [Fact]
+    public void A_readable_byte_0_prevents_the_write()
+    {
+        var bus = FakeSmbus.CreateDdr4(Slot0Address);
+        bus.SetEeprom(0, 0x23); bus.SetEeprom(1, 0x11); bus.SetEeprom(11, 0x03);
+        bus.Fault = (a, rw, reg) => a == Slot0Address && rw == I2CConstants.I2C_SMBUS_READ && reg != 11 && reg != 0 ? -6 : null;
+        _ = new SPDDetector(bus, Slot0Address);
+        Assert.DoesNotContain((Slot0Address, (byte)11), bus.Writes);
+    }
+
     private sealed class FakeSmbus : SMBusInterface
     {
         private readonly byte _slotAddress;
@@ -180,6 +253,8 @@ public class SpdPageResetTests
         public int Mr11Page0WriteAttempts { get; private set; }
         public int FailMr11Page0WritesRemaining { get; set; }
         public int? ThrowOnEepromOffset { get; set; }
+        public Func<byte, byte, byte, int?> Fault { get; set; } // address, read(1)/write(0), register
+        public List<(byte Addr, byte Reg)> Writes { get; } = [];
         public int TotalPageWrites => ByteDataPageWrites + ProcCallPageWrites + Spa0Writes;
 
         private FakeSmbus(byte slotAddress, bool isDdr5, bool hasWriteProtection)
@@ -247,6 +322,8 @@ public class SpdPageResetTests
 
         protected override int I2CSMBusXfer(byte addr, byte read_write, byte command, int size, SMBusData data)
         {
+            if (read_write == I2CConstants.I2C_SMBUS_WRITE) Writes.Add((addr, command));
+            if (Fault?.Invoke(addr, read_write, command) is { } status) return status;
             if (!_isDdr5)
                 return HandleDdr4(addr, read_write, command, size, data);
 
@@ -267,7 +344,7 @@ public class SpdPageResetTests
             {
                 if (command < 0x80)
                 {
-                    data.ByteData = command == 11 ? CurrentPage : _hubRegs[command];
+                    data.ByteData = command == 11 ? CurrentPage : ZeroIdentityOffPage0 && CurrentPage != 0 && command <= 4 ? (byte)0 : _hubRegs[command];
                     return 0;
                 }
 
@@ -301,6 +378,9 @@ public class SpdPageResetTests
 
             return -22;
         }
+
+        public bool ZeroIdentityOffPage0 { get; set; }
+        public void SetEeprom(int offset, byte value) => _eeprom[offset] = value;
 
         private int WriteDdr5Page(byte page, bool viaProcCall)
         {
