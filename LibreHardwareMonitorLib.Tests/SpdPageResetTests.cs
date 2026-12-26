@@ -180,6 +180,7 @@ public class SpdPageResetTests
         for (int i = 0; i < 2; i++)
         {
             dimm.Update();
+            Assert.Equal(40f, temperature.Value);
             Assert.True(dimm.LastReadFailed);
             Assert.False(dimm.LastReadTimedOut);
         }
