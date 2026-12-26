@@ -56,7 +56,11 @@ internal sealed class MsiPsu : Hardware
         {
             using HidStream stream = device.Open();
             if (_initializedDevice != device)
+            {
+                // Every other sensor waits for this read, so a power supply that has not answered yet gets no long timeout.
+                stream.ReadTimeout = stream.WriteTimeout = UsbApi.TimeoutMs;
                 Initialize(device, stream);
+            }
 
             info = _hasPinCurrents ? UsbApi.PinCurrentsInfoList(stream) : UsbApi.InfoList(stream);
         }

@@ -176,6 +176,29 @@ public partial class MsiPsuTests
         Assert.All(psu.Sensors, s => Assert.NotNull(s.Value));
     }
 
+    [Fact]
+    public void Meg_that_never_answered_is_asked_with_a_short_timeout()
+    {
+        FakeDevice device = new(0x56d4, new());
+        MsiPsu psu = new(device, new NoSettings(), 0, "MEG Ai1300P", false);
+        Assert.Equal(new[] { 3000 }, device.ReadTimeouts);
+
+        Assert.Throws<TimeoutException>(psu.Update);
+        Assert.Throws<TimeoutException>(psu.Update);
+        Assert.Equal(new[] { 3000, 250, 250 }, device.ReadTimeouts);
+
+        device.Replies["FA51"] = "FA51" + Hex("MEG Ai1300P");
+        device.Replies["51E0"] = "51E0" + "0000000000000000000000000000000000000000" + "06D348F084CA61E0AAC913E0" + "7308C0EA34006310";
+        device.Replies["51D1"] = "51D1F0A00200";
+        psu.Update();
+        Assert.Equal(230, Value(psu, 9));
+
+        // Once it has answered, reads wait as long as they always did.
+        device.ReadTimeouts.Clear();
+        psu.Update();
+        Assert.Equal(new[] { 3000, 3000 }, device.ReadTimeouts);
+    }
+
     private static FakeDevice TsDevice(string telemetry) => new(0xaa6f, new()
     {
         ["FA51"] = TsHandshake,
@@ -206,6 +229,7 @@ public partial class MsiPsuTests
     {
         public Dictionary<string, string> Replies { get; } = replies;
         public List<string> Sent { get; } = new();
+        public List<int> ReadTimeouts { get; } = new();
         public override int ProductID => productId;
         public override int VendorID => 0x0db0;
         public override int ReleaseNumberBcd => 0;
@@ -248,6 +272,7 @@ public partial class MsiPsuTests
 
         public override int Read(byte[] buffer, int offset, int count)
         {
+            device.ReadTimeouts.Add(ReadTimeout);
             if (_pending.Count == 0)
                 throw new TimeoutException();
 

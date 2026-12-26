@@ -45,7 +45,7 @@ internal static class UsbApi
 
     public const int PinCount = 12;
 
-    private const int TimeoutMs = 250;
+    public const int TimeoutMs = 250;
     private const int ReportLength = 65;
 
     // Report ID, command echo and register echo come before the payload.

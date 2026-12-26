@@ -70,7 +70,7 @@ public class MsiPsuGroup : IGroup, IHardwareChanged
     public event HardwareEventHandler HardwareAdded;
 
 #pragma warning disable 67
-    // A disconnected power supply keeps its node, without values, until it returns.
+    // A disconnected power supply keeps its node until it returns; the MEG model also keeps its last values.
     public event HardwareEventHandler HardwareRemoved;
 #pragma warning restore 67
 
