@@ -22,6 +22,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
 {
     private static readonly object _lock = new();
     private static volatile bool _detectionStopped;
+    internal static readonly ManualResetEvent DetectionStop = new(false);
     private List<Hardware> _hardware = [];
 
     private CancellationTokenSource _cancellationTokenSource;
@@ -112,7 +113,14 @@ internal class MemoryGroup : IGroup, IHardwareChanged
     internal static bool DetectionStopped
     {
         get => _detectionStopped;
-        set => _detectionStopped = value;
+        set
+        {
+            _detectionStopped = value;
+            if (value)
+                DetectionStop.Set();
+            else
+                DetectionStop.Reset();
+        }
     }
 
     internal static bool WaitForDetectionPass(TimeSpan timeout)

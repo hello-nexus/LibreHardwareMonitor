@@ -26,12 +26,14 @@ public static class SmbusAccessGuard
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromMilliseconds(1500);
 
     private static readonly object InitLock = new();
+    private static readonly object FreeWaitLock = new();
     private static bool _initAttempted;
     private static ISmbusMutexHandle _realHandle;
 
     internal interface ISmbusMutexHandle
     {
-        bool TryWait(TimeSpan timeout, out bool wasAbandoned);
+        // A signaled stop handle wins over a free lock: false, and the lock is not taken.
+        bool TryWait(TimeSpan timeout, out bool wasAbandoned, params WaitHandle[] stops);
 
         void Release();
     }
@@ -82,17 +84,28 @@ public static class SmbusAccessGuard
 
     /// <summary>
     /// Stops RAM detection in this process for good, for a host about to exit: no slot is probed after this.
-    /// Waits up to <paramref name="timeout"/> for a pass in progress; true when none is left running.
+    /// Waits up to <paramref name="timeout"/> for a pass or a wait for the lock in progress; true when
+    /// detection no longer owns the lock and cannot take it again.
     /// </summary>
     public static bool StopDetection(TimeSpan timeout)
     {
         MemoryGroup.DetectionStopped = true;
-        return MemoryGroup.WaitForDetectionPass(timeout);
+        var elapsed = Stopwatch.StartNew();
+        if (!MemoryGroup.WaitForDetectionPass(timeout))
+            return false;
+
+        TimeSpan remaining = timeout - elapsed.Elapsed;
+        if (!Monitor.TryEnter(FreeWaitLock, remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero))
+            return false;
+
+        Monitor.Exit(FreeWaitLock);
+        return true;
     }
 
     /// <summary>
     /// Blocks until the SMBus lock can be taken, releases it at once and returns true; false when
-    /// cancelled or when there is no lock to wait on. Wakes as soon as the lock frees up.
+    /// cancelled, when detection is stopped or when there is no lock to wait on. Wakes as soon as the
+    /// lock frees up.
     /// </summary>
     internal static bool WaitUntilFree(CancellationToken token)
     {
@@ -100,19 +113,23 @@ public static class SmbusAccessGuard
         if (handle == null)
             return false;
 
-        while (!token.IsCancellationRequested)
+        // Held until the release, so StopDetection sees the lock let go.
+        lock (FreeWaitLock)
         {
-            if (handle.TryWait(WaitSlice, out _))
+            while (!token.IsCancellationRequested && !MemoryGroup.DetectionStopped)
             {
-                handle.Release();
-                return !token.IsCancellationRequested;
+                if (handle.TryWait(WaitSlice, out _, MemoryGroup.DetectionStop, token.WaitHandle))
+                {
+                    handle.Release();
+                    return !token.IsCancellationRequested;
+                }
             }
         }
 
         return false;
     }
 
-    // Upper bound on how late a cancellation is noticed while the lock stays busy.
+    // Longest single wait on the lock while it stays busy.
     internal static TimeSpan WaitSlice { get; set; } = TimeSpan.FromSeconds(5);
 
     private static ISmbusMutexHandle ResolveHandle()
@@ -195,12 +212,12 @@ public static class SmbusAccessGuard
 
     private sealed class RealSmbusMutexHandle(Mutex mutex) : ISmbusMutexHandle
     {
-        public bool TryWait(TimeSpan timeout, out bool wasAbandoned)
+        public bool TryWait(TimeSpan timeout, out bool wasAbandoned, params WaitHandle[] stops)
         {
             wasAbandoned = false;
             try
             {
-                return mutex.WaitOne(timeout);
+                return WaitHandle.WaitAny([.. stops, mutex], timeout) == stops.Length;
             }
             catch (AbandonedMutexException)
             {

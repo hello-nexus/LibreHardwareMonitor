@@ -260,6 +260,53 @@ public class MemoryRedetectTests : IDisposable
         Assert.Equal(1, handle.Waits);
     }
 
+    [Fact]
+    public void Stopping_detection_wakes_a_wait_for_the_lock_and_never_takes_it()
+    {
+        using var waiting = new ManualResetEventSlim();
+        var handle = new StepMutexHandle(busyWaits: 0) { OnWait = _ => waiting.Set(), Block = true };
+        SmbusAccessGuard.TestHandle = handle;
+        bool free = true;
+        var retry = new Thread(() => free = SmbusAccessGuard.WaitUntilFree(CancellationToken.None)) { IsBackground = true };
+        retry.Start();
+        Assert.True(waiting.Wait(TimeSpan.FromSeconds(10)));
+
+        Assert.True(SmbusAccessGuard.StopDetection(TimeSpan.FromSeconds(10)));
+
+        Assert.True(retry.Join(TimeSpan.FromSeconds(10)));
+        Assert.False(free);
+        Assert.Equal(1, handle.Waits);
+        Assert.Equal(0, handle.Releases);
+        Assert.False(SmbusAccessGuard.WaitUntilFree(CancellationToken.None));
+        Assert.Equal(1, handle.Waits);
+    }
+
+    [Fact]
+    public void Stopping_detection_waits_until_a_lock_taken_by_the_retry_wait_is_released()
+    {
+        using var taken = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var handle = new StepMutexHandle(busyWaits: 0)
+        {
+            OnRelease = () =>
+            {
+                taken.Set();
+                release.Wait(TimeSpan.FromSeconds(10));
+            },
+        };
+        SmbusAccessGuard.TestHandle = handle;
+        var retry = new Thread(() => SmbusAccessGuard.WaitUntilFree(CancellationToken.None)) { IsBackground = true };
+        retry.Start();
+        Assert.True(taken.Wait(TimeSpan.FromSeconds(10)));
+
+        Assert.False(SmbusAccessGuard.StopDetection(TimeSpan.Zero));
+        release.Set();
+        Assert.True(SmbusAccessGuard.StopDetection(TimeSpan.FromSeconds(10)));
+
+        Assert.Equal(1, handle.Releases);
+        Assert.True(retry.Join(TimeSpan.FromSeconds(10)));
+    }
+
     private sealed class NullSettings : LibreHardwareMonitor.Hardware.ISettings
     {
         public bool Contains(string name) => false;
@@ -273,15 +320,24 @@ public class MemoryRedetectTests : IDisposable
         public int Waits { get; private set; }
         public int Releases { get; private set; }
         public Action<int> OnWait { get; init; }
+        public Action OnRelease { get; init; }
+        public bool Block { get; init; }
 
-        public bool TryWait(TimeSpan timeout, out bool wasAbandoned)
+        public bool TryWait(TimeSpan timeout, out bool wasAbandoned, params WaitHandle[] stops)
         {
             wasAbandoned = false;
             Waits++;
             OnWait?.Invoke(Waits);
+            if (Block)
+                return WaitHandle.WaitAny(stops, TimeSpan.FromSeconds(10)) == WaitHandle.WaitTimeout;
+
             return Waits > busyWaits;
         }
 
-        public void Release() => Releases++;
+        public void Release()
+        {
+            OnRelease?.Invoke();
+            Releases++;
+        }
     }
 }
