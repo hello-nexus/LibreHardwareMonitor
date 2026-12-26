@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Threading;
+using RAMSPDToolkit.SPD;
 
 namespace LibreHardwareMonitor.Hardware.Memory;
 
@@ -60,7 +61,30 @@ public static class SmbusAccessGuard
         }, out _, timeout);
     }
 
-    public static bool TryRun<T>(Func<T> func, out T result, TimeSpan? timeout = null)
+    public static bool TryRun<T>(Func<T> func, out T result, TimeSpan? timeout = null) => TryRun(func, out result, timeout, []);
+
+    /// <summary>
+    /// One hold of the lock for RAM detection. After <see cref="StopDetection"/> it is refused, also while it waits
+    /// for the lock, and SPD reads inside it end with an <see cref="OperationCanceledException"/>.
+    /// </summary>
+    internal static bool TryRunDetection<T>(Func<T> func, out T result)
+    {
+        result = default;
+        if (MemoryGroup.DetectionStopped)
+            return false;
+
+        SPDAccessor.StopsReads = true;
+        try
+        {
+            return TryRun(func, out result, null, MemoryGroup.DetectionStop);
+        }
+        finally
+        {
+            SPDAccessor.StopsReads = false;
+        }
+    }
+
+    private static bool TryRun<T>(Func<T> func, out T result, TimeSpan? timeout, params WaitHandle[] stops)
     {
         result = default;
         ISmbusMutexHandle handle = ResolveHandle();
@@ -73,7 +97,7 @@ public static class SmbusAccessGuard
             return true;
         }
 
-        if (!handle.TryWait(timeout ?? DefaultTimeout, out _))
+        if (!handle.TryWait(timeout ?? DefaultTimeout, out _, stops))
             return false;
 
         try

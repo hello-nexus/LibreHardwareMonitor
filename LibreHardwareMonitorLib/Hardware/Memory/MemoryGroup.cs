@@ -116,6 +116,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         set
         {
             _detectionStopped = value;
+            SPDAccessor.ReadsStopped = value;
             if (value)
                 DetectionStop.Set();
             else
@@ -149,7 +150,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                     // and reloads PawnIO modules, so retries must never re-run it while DIMMs exist.
                     // Bus detection takes the SMBus lock itself and finds no bus when it is refused,
                     // so take it here first: a refusal then counts as busy, not as no RAM.
-                    if (!SmbusAccessGuard.TryRun(SMBusManager.DetectSMBuses))
+                    if (!SmbusAccessGuard.TryRunDetection(() => { SMBusManager.DetectSMBuses(); return true; }, out _))
                     {
                         _hadLockTimeout = true;
                         return false;
@@ -325,20 +326,28 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                 continue;
             }
 
-            if (!SmbusAccessGuard.TryRun(() => new SPDDetector(slot.Bus, slot.Address), out SPDDetector detector))
+            try
             {
-                remaining.Add(slot);
-                continue;
+                if (!SmbusAccessGuard.TryRunDetection(() => new SPDDetector(slot.Bus, slot.Address), out SPDDetector detector))
+                {
+                    remaining.Add(slot);
+                    continue;
+                }
+
+                if (detector.Accessor == null)
+                    continue;
+
+                DimmMemory memory = CreateDimmMemory(slot.Bus, slot.Address, detector.Accessor, settings);
+                if (memory != null)
+                    additions.Add(memory);
+                else
+                    remaining.Add(slot);
             }
-
-            if (detector.Accessor == null)
-                continue;
-
-            DimmMemory memory = CreateDimmMemory(slot.Bus, slot.Address, detector.Accessor, settings);
-            if (memory != null)
-                additions.Add(memory);
-            else
+            catch (OperationCanceledException)
+            {
+                // Detection was stopped inside a read; the lock is free again and the stick is on page 0.
                 remaining.Add(slot);
+            }
         }
 
         hadLockTimeout = remaining.Count > 0;
@@ -356,7 +365,8 @@ internal class MemoryGroup : IGroup, IHardwareChanged
 
     internal static DimmMemory CreateDimmMemory(SMBusInterface bus, byte address, SPDAccessor ram, ISettings settings)
     {
-        if (!SmbusAccessGuard.TryRun(() =>
+        // Refused once detection is stopped: only this part leaves page 0.
+        if (!SmbusAccessGuard.TryRunDetection(() =>
         {
             try
             {
@@ -387,7 +397,9 @@ internal class MemoryGroup : IGroup, IHardwareChanged
         {
             // Detection reads switch SPD pages (DDR5 page 4 for part number, page 1 for capacity).
             // Restoring page 0 here keeps the hub off non-zero pages across crashes and non-thermal sticks.
-            ram.ChangePage(PageData.ThermalData);
+            bool restored = ram.ChangePage(PageData.ThermalData);
+            for (int attempt = 1; !restored && ram is DDR4AccessorBase && attempt < PageResetMaxAttempts; attempt++)
+                restored = ram.ChangePage(PageData.ThermalData);
         }
         catch
         {
