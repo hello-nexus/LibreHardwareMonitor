@@ -70,7 +70,7 @@ public class MsiPsuGroup : IGroup, IHardwareChanged
     public event HardwareEventHandler HardwareAdded;
 
 #pragma warning disable 67
-    // A disconnected power supply keeps its node until it returns; the MEG model also keeps its last values.
+    // A disconnected power supply keeps its node until it returns.
     public event HardwareEventHandler HardwareRemoved;
 #pragma warning restore 67
 
@@ -182,7 +182,7 @@ public class MsiPsuGroup : IGroup, IHardwareChanged
         }
 
         (string name, bool hasPinCurrents) = _models[device.ProductID];
-        MsiPsu added = new(device, _settings, _hardware.Count, name, hasPinCurrents);
+        MsiPsu added = new(device, _settings, _hardware.Count, name, hasPinCurrents, _log);
 
         lock (_stateLock)
         {

@@ -6,6 +6,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using HidSharp;
 
@@ -13,16 +14,22 @@ namespace LibreHardwareMonitor.Hardware.Psu.Msi;
 
 internal sealed class MsiPsu : Hardware
 {
+    private static readonly TimeSpan _failureLogInterval = TimeSpan.FromMinutes(10);
+
     private readonly bool _hasPinCurrents;
+    private readonly Action<string> _log;
     private readonly List<PsuSensor> _sensors = [];
     private volatile HidDevice _device;
     private HidDevice _initializedDevice;
+    private Stopwatch _sinceFailureLog;
+    private long _lastGoodReadMs = -1;
 
-    public MsiPsu(HidDevice device, ISettings settings, int index, string modelName, bool hasPinCurrents)
+    public MsiPsu(HidDevice device, ISettings settings, int index, string modelName, bool hasPinCurrents, Action<string> log = null)
         : base("MSI PSU", new Identifier("psu", "msi", index.ToString()), settings)
     {
         _device = device;
         _hasPinCurrents = hasPinCurrents;
+        _log = log;
         Name = $"MSI {modelName}";
 
         try
@@ -51,6 +58,9 @@ internal sealed class MsiPsu : Hardware
     {
         float[] info = null;
         HidDevice device = _device;
+        bool firstFailure = _initializedDevice == device;
+        int limitMs = 0;
+        Stopwatch elapsed = Stopwatch.StartNew();
 
         try
         {
@@ -58,14 +68,30 @@ internal sealed class MsiPsu : Hardware
             if (_initializedDevice != device)
             {
                 // Every other sensor waits for this read, so a power supply that has not answered yet gets no long timeout.
-                stream.ReadTimeout = stream.WriteTimeout = UsbApi.TimeoutMs;
+                // One that answers, only slower, keeps twice the time it last needed.
+                limitMs = (int)Math.Min(stream.ReadTimeout, Math.Max(UsbApi.TimeoutMs, 2 * _lastGoodReadMs));
+                stream.ReadTimeout = stream.WriteTimeout = limitMs;
                 Initialize(device, stream);
+                elapsed.Restart();
             }
 
             info = _hasPinCurrents ? UsbApi.PinCurrentsInfoList(stream) : UsbApi.InfoList(stream);
+            if (info != null)
+                _lastGoodReadMs = elapsed.ElapsedMilliseconds;
         }
-        catch (Exception) when (_hasPinCurrents)
+        catch (Exception e)
         {
+            if (!_hasPinCurrents)
+            {
+                // A single failed read keeps the last values, and the caller logs it.
+                if (firstFailure)
+                {
+                    _initializedDevice = null;
+                    throw;
+                }
+                LogFailure(e, elapsed.ElapsedMilliseconds, limitMs);
+            }
+
             // Reported below as sensors without a value.
         }
 
@@ -74,6 +100,17 @@ internal sealed class MsiPsu : Hardware
             _initializedDevice = null;
 
         _sensors.ForEach(s => s.Update(info));
+    }
+
+    /// <summary>Tells a power supply that stopped answering from one that is slower than the limit.</summary>
+    private void LogFailure(Exception e, long elapsedMs, int limitMs)
+    {
+        if (_log == null || _sinceFailureLog?.Elapsed < _failureLogInterval)
+            return;
+
+        _sinceFailureLog = Stopwatch.StartNew();
+        string lastGood = _lastGoodReadMs < 0 ? "none since start" : $"took {_lastGoodReadMs} ms";
+        _log($"[lhm] MSI PSU read failed after {elapsedMs} ms (limit {limitMs} ms per reply): {Name}: {e.GetType().Name}; last good read {lastGood}");
     }
 
     private string Initialize(HidDevice device, HidStream stream)
