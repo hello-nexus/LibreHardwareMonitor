@@ -282,6 +282,25 @@ public class MemoryRedetectTests : IDisposable
     }
 
     [Fact]
+    public void Stopping_detection_ends_a_pass_that_waits_for_the_lock()
+    {
+        using var waiting = new ManualResetEventSlim();
+        var handle = new StepMutexHandle(busyWaits: 0) { OnWait = _ => waiting.Set(), Block = true };
+        SmbusAccessGuard.TestHandle = handle;
+        var settings = new NullSettings();
+        var group = new MemoryGroup(settings, [new(null, 0x50), new(null, 0x51)]);
+        var pass = new Thread(() => group.TryAddDimms(settings)) { IsBackground = true };
+        pass.Start();
+        Assert.True(waiting.Wait(TimeSpan.FromSeconds(10)));
+
+        Assert.True(SmbusAccessGuard.StopDetection(TimeSpan.FromSeconds(5)));
+
+        Assert.True(pass.Join(TimeSpan.FromSeconds(10)));
+        Assert.Equal(1, handle.Waits);
+        Assert.Equal(0, handle.Releases);
+    }
+
+    [Fact]
     public void Stopping_detection_waits_until_a_lock_taken_by_the_retry_wait_is_released()
     {
         using var taken = new ManualResetEventSlim();

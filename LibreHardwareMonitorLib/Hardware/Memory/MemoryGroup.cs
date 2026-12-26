@@ -345,7 +345,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
             }
             catch (OperationCanceledException)
             {
-                // Detection was stopped inside a read; the lock is free again and the stick is on page 0.
+                // Detection was stopped inside a read; the lock is free again and no page was left changed.
                 remaining.Add(slot);
             }
         }

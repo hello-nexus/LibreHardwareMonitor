@@ -281,6 +281,23 @@ public class SpdPageResetTests : IDisposable
         Assert.Equal(0, bus.CurrentPage);
     }
 
+    [Theory]
+    [InlineData(Stick.Ddr4)]
+    [InlineData(Stick.Ddr5)]
+    public void Stopping_detection_once_the_second_part_holds_the_lock_still_never_leaves_page_0(Stick stick)
+    {
+        var bus = Create(stick);
+        SmbusAccessGuard.TestHandle = new PageCheckingHandle(bus) { OnTaken = n => MemoryGroup.DetectionStopped = n == 2 };
+        var settings = new NullSettings();
+        var group = new MemoryGroup(settings, [new(bus, Slot0Address)]);
+
+        group.TryAddDimms(settings);
+
+        Assert.True(MemoryGroup.DetectionStopped);
+        Assert.False(FoundStick(group));
+        Assert.DoesNotContain(bus.VisitedPages, page => page != 0);
+    }
+
     [Fact]
     public void Stopping_detection_ends_a_read_that_keeps_retrying_a_busy_bus()
     {
@@ -317,6 +334,7 @@ public class SpdPageResetTests : IDisposable
         public int Releases { get; private set; }
         public int ReleasedOffPage0 { get; private set; }
         public Action<int> OnRelease { get; init; }
+        public Action<int> OnTaken { get; init; }
 
         public bool TryWait(TimeSpan timeout, out bool wasAbandoned, params WaitHandle[] stops)
         {
@@ -325,6 +343,7 @@ public class SpdPageResetTests : IDisposable
                 return false;
 
             Waits++;
+            OnTaken?.Invoke(Waits);
             return true;
         }
 

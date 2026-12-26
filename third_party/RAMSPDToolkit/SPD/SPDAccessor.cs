@@ -85,7 +85,7 @@ namespace RAMSPDToolkit.SPD
         [ThreadStatic]
         public static bool StopsReads;
 
-        static void ThrowIfStopped()
+        protected static void ThrowIfStopped()
         {
             if (StopsReads && ReadsStopped)
             {

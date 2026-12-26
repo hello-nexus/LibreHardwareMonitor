@@ -221,6 +221,11 @@ namespace RAMSPDToolkit.SPD
 
         protected override void SetPage(byte page)
         {
+            if (page != 0)
+            {
+                ThrowIfStopped();
+            }
+
             //Switch page
             var status = _Bus.i2c_smbus_write_byte_data((byte)(DDR4Constants.SPD_DDR4_ADDRESS_PAGE + page), 0x00, DDR4Constants.SPD_DDR4_EEPROM_PAGE_MASK);
 
