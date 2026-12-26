@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using HidSharp;
 using LibreHardwareMonitor.Hardware;
 using LibreHardwareMonitor.Hardware.Psu.Msi;
@@ -183,8 +184,8 @@ public partial class MsiPsuTests
         MsiPsu psu = new(device, new NoSettings(), 0, "MEG Ai1300P", false);
         Assert.Equal(new[] { 3000 }, device.ReadTimeouts);
 
-        Assert.Throws<TimeoutException>(psu.Update);
-        Assert.Throws<TimeoutException>(psu.Update);
+        psu.Update();
+        psu.Update();
         Assert.Equal(new[] { 3000, 250, 250 }, device.ReadTimeouts);
 
         device.Replies["FA51"] = "FA51" + Hex("MEG Ai1300P");
@@ -197,6 +198,75 @@ public partial class MsiPsuTests
         device.ReadTimeouts.Clear();
         psu.Update();
         Assert.Equal(new[] { 3000, 3000 }, device.ReadTimeouts);
+    }
+
+    [Theory]
+    [InlineData("")] // silence, as after sleep
+    [InlineData("00FE")] // no handshake yet
+    public void Meg_keeps_its_values_for_one_failed_read_and_clears_them_on_the_next(string bad)
+    {
+        const string telemetry = "51E0" + "0000000000000000000000000000000000000000" + "06D348F084CA61E0AAC913E0" + "7308C0EA34006310";
+        FakeDevice device = new(0x56d4, new()
+        {
+            ["FA51"] = "FA51" + Hex("MEG Ai1300P"),
+            ["51E0"] = telemetry,
+            ["51D1"] = "51D1F0A00200"
+        });
+        List<string> log = new();
+        MsiPsu psu = new(device, new NoSettings(), 0, "MEG Ai1300P", false, log.Add);
+        psu.Update();
+        string[] before = Describe(psu);
+
+        device.Replies["51E0"] = bad;
+        Assert.ThrowsAny<Exception>(psu.Update);
+        Assert.Equal(before, Describe(psu));
+        Assert.Empty(log);
+
+        // Only the first failed read may wait the long timeout.
+        device.Sent.Clear();
+        device.ReadTimeouts.Clear();
+        psu.Update();
+        Assert.Equal(new[] { "FA51", "51E0" }, device.Sent);
+        Assert.Equal(new[] { 250, 250 }, device.ReadTimeouts);
+        Assert.All(psu.Sensors, s => Assert.Null(s.Value));
+
+        // One line per outage, not one per poll.
+        psu.Update();
+        Assert.Matches(@"^\[lhm\] MSI PSU read failed after \d+ ms \(limit 250 ms per reply\): MSI MEG Ai1300P: \w+; last good read took \d+ ms$", Assert.Single(log));
+
+        device.Replies["51E0"] = telemetry;
+        psu.Update();
+        Assert.Equal(before, Describe(psu));
+
+        device.Sent.Clear();
+        device.ReadTimeouts.Clear();
+        psu.Update();
+        Assert.Equal(new[] { "51E0", "51D1" }, device.Sent);
+        Assert.Equal(new[] { 3000, 3000 }, device.ReadTimeouts);
+    }
+
+    [Fact]
+    public void Meg_that_answers_slowly_is_not_cut_off_after_one_failed_read()
+    {
+        FakeDevice device = new(0x56d4, new()
+        {
+            ["FA51"] = "FA51" + Hex("MEG Ai1300P"),
+            ["51E0"] = "51E0" + "0000000000000000000000000000000000000000" + "06D348F084CA61E0AAC913E0" + "7308C0EA34006310",
+            ["51D1"] = "51D1F0A00200"
+        });
+        MsiPsu psu = new(device, new NoSettings(), 0, "MEG Ai1300P", false);
+        device.Opening = () => Thread.Sleep(300);
+        psu.Update();
+
+        string telemetry = device.Replies["51E0"];
+        device.Replies["51E0"] = "";
+        Assert.ThrowsAny<Exception>(psu.Update);
+        device.Replies["51E0"] = telemetry;
+        device.ReadTimeouts.Clear();
+        psu.Update();
+
+        Assert.All(device.ReadTimeouts, ms => Assert.InRange(ms, 600, 3000));
+        Assert.Equal(230, Value(psu, 9));
     }
 
     private static FakeDevice TsDevice(string telemetry) => new(0xaa6f, new()
