@@ -194,6 +194,20 @@ public class SmbusAccessGuardTests : IDisposable
 
     [WindowsOnlyFact]
     [Trait("Platform", "Windows")]
+    public void Windows_a_signaled_stop_wins_over_a_free_lock()
+    {
+        SmbusAccessGuard.ISmbusMutexHandle handle = SmbusAccessGuard.CreateNamedHandleForTest(@"Global\Nexus.LhmTest.Stop." + Guid.NewGuid().ToString("N"));
+        Assert.NotNull(handle);
+        using var stop = new ManualResetEvent(true);
+
+        Assert.False(handle.TryWait(TimeSpan.FromSeconds(10), out _, stop));
+        stop.Reset();
+        Assert.True(handle.TryWait(TimeSpan.FromSeconds(10), out _, stop));
+        handle.Release();
+    }
+
+    [WindowsOnlyFact]
+    [Trait("Platform", "Windows")]
     public void Windows_real_mutex_handles_abandoned_and_reentrancy()
     {
         string name = @"Global\Nexus.LhmTest.Smbus." + Guid.NewGuid().ToString("N");
@@ -313,7 +327,7 @@ public class SmbusAccessGuardTests : IDisposable
     {
         private int _index;
 
-        public bool TryWait(TimeSpan timeout, out bool wasAbandoned)
+        public bool TryWait(TimeSpan timeout, out bool wasAbandoned, params WaitHandle[] stops)
         {
             wasAbandoned = false;
             int i = _index++;
@@ -338,7 +352,7 @@ public class SmbusAccessGuardTests : IDisposable
         public int ReleaseCount { get; private set; }
         public int Depth { get; private set; }
 
-        public bool TryWait(TimeSpan timeout, out bool wasAbandoned)
+        public bool TryWait(TimeSpan timeout, out bool wasAbandoned, params WaitHandle[] stops)
         {
             WaitCount++;
             wasAbandoned = false;

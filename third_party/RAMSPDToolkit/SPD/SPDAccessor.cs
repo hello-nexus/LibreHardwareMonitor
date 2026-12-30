@@ -32,6 +32,12 @@ namespace RAMSPDToolkit.SPD
 
         ~SPDAccessor()
         {
+            // Runs without the SMBus lock, so it must not touch the bus next to the host's last page reset.
+            if (ReadsStopped)
+            {
+                return;
+            }
+
             //Reset page
             SetPage(0);
         }
@@ -66,10 +72,35 @@ namespace RAMSPDToolkit.SPD
 
         #endregion
 
+        #region Stop
+
+        /// <summary>
+        /// Set once by a host about to exit. Threads with <see cref="StopsReads"/> set end their next read with an <see cref="OperationCanceledException"/>.
+        /// </summary>
+        public static volatile bool ReadsStopped;
+
+        /// <summary>
+        /// Whether <see cref="ReadsStopped"/> applies to reads on this thread.
+        /// </summary>
+        [ThreadStatic]
+        public static bool StopsReads;
+
+        protected static void ThrowIfStopped()
+        {
+            if (StopsReads && ReadsStopped)
+            {
+                throw new OperationCanceledException();
+            }
+        }
+
+        #endregion
+
         #region Protected
 
         protected static int RetryReadByteData(SMBusInterface bus, byte address, byte what, int retries, out byte byteData)
         {
+            ThrowIfStopped();
+
             var status = bus.i2c_smbus_read_byte_data(address, what);
 
             if (status < 0 && retries > 0)
@@ -87,6 +118,8 @@ namespace RAMSPDToolkit.SPD
                     while (status < 0 && retry-- > 0)
                     {
                         Thread.Sleep(SPDConstants.SPD_IO_DELAY);
+
+                        ThrowIfStopped();
 
                         status = bus.i2c_smbus_read_byte_data(address, what);
                     }
@@ -107,6 +140,8 @@ namespace RAMSPDToolkit.SPD
 
         protected static int RetryReadWordData(SMBusInterface bus, byte address, byte what, int retries, out ushort word)
         {
+            ThrowIfStopped();
+
             var status = bus.i2c_smbus_read_word_data(address, what);
 
             if (status < 0 && retries > 0)
@@ -124,6 +159,8 @@ namespace RAMSPDToolkit.SPD
                     while (status < 0 && retry-- > 0)
                     {
                         Thread.Sleep(SPDConstants.SPD_IO_DELAY);
+
+                        ThrowIfStopped();
 
                         status = bus.i2c_smbus_read_word_data(address, what);
                     }
@@ -144,6 +181,8 @@ namespace RAMSPDToolkit.SPD
 
         protected static int RetryReadWordDataSwapped(SMBusInterface bus, byte address, byte what, int retries, out ushort word)
         {
+            ThrowIfStopped();
+
             var status = bus.i2c_smbus_read_word_data_swapped(address, what);
 
             if (status < 0 && retries > 0)
@@ -161,6 +200,8 @@ namespace RAMSPDToolkit.SPD
                     while (status < 0 && retry-- > 0)
                     {
                         Thread.Sleep(SPDConstants.SPD_IO_DELAY);
+
+                        ThrowIfStopped();
 
                         status = bus.i2c_smbus_read_word_data_swapped(address, what);
                     }
@@ -183,6 +224,8 @@ namespace RAMSPDToolkit.SPD
         {
             bytes = new byte[length];
 
+            ThrowIfStopped();
+
             var status = bus.i2c_smbus_read_block_data_compat(address, what, length, bytes);
 
             if (status < 0 && retries > 0)
@@ -200,6 +243,8 @@ namespace RAMSPDToolkit.SPD
                     while (status < 0 && retry-- > 0)
                     {
                         Thread.Sleep(SPDConstants.SPD_IO_DELAY);
+
+                        ThrowIfStopped();
 
                         status = bus.i2c_smbus_read_block_data_compat(address, what, length, bytes);
                     }

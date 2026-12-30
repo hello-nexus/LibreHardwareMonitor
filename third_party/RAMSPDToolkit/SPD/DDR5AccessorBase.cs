@@ -242,6 +242,11 @@ namespace RAMSPDToolkit.SPD
                 return;
             }
 
+            if (page != 0)
+            {
+                ThrowIfStopped();
+            }
+
             int status;
 
             //Linux Kernel (i2c-i801.c) supports PROC_CALL, but unfortunately only with I2C_SMBUS_WRITE

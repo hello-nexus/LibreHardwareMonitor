@@ -718,7 +718,7 @@ public class StuckBusCheckTests : IDisposable
             }
         }
 
-        public bool TryWait(TimeSpan timeout, out bool wasAbandoned)
+        public bool TryWait(TimeSpan timeout, out bool wasAbandoned, params WaitHandle[] stops)
         {
             wasAbandoned = false;
             return _grants(_waits++);
