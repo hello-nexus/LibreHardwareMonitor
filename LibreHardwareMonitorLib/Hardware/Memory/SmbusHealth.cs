@@ -112,7 +112,8 @@ internal static class StuckBusCheck
     internal static Read ReadOnce(SMBusInterface bus, byte address)
     {
         var clock = Stopwatch.StartNew();
-        return SmbusAccessGuard.TryRun(() => bus.i2c_smbus_read_byte_data(address, 0), out int status)
+        // Refused once detection is stopped, also while it waits for the lock.
+        return SmbusAccessGuard.TryRunDetection(() => bus.i2c_smbus_read_byte_data(address, 0), out int status)
             ? new Read(address, status, clock.ElapsedMilliseconds)
             : new Read(address, null, clock.ElapsedMilliseconds);
     }

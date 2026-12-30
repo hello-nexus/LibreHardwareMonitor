@@ -348,7 +348,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
             try
             {
                 bool Cancelled() => token.IsCancellationRequested || _detectionStopped;
-                WaitHandle[] wakeups = [token.WaitHandle, SmbusHealth.RecheckSignal];
+                WaitHandle[] wakeups = [token.WaitHandle, DetectionStop, SmbusHealth.RecheckSignal];
                 var stuckFor = Stopwatch.StartNew();
                 bool answerLogged = false;
 
@@ -356,7 +356,7 @@ internal class MemoryGroup : IGroup, IHardwareChanged
                              () => _stuck,
                              () =>
                              {
-                                 if (!StuckBusCheck.WaitForAnswer(BusAnswers, delay => WaitHandle.WaitAny(wakeups, delay) != 0, Cancelled, () => stuckFor.Elapsed))
+                                 if (!StuckBusCheck.WaitForAnswer(BusAnswers, delay => WaitHandle.WaitAny(wakeups, delay) is not (0 or 1), Cancelled, () => stuckFor.Elapsed))
                                      return false;
 
                                  if (!answerLogged)

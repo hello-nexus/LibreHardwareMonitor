@@ -426,6 +426,35 @@ public class StuckBusCheckTests : IDisposable
     }
 
     [Fact]
+    public void Stopping_detection_wakes_the_retry_thread_before_the_next_recheck()
+    {
+        var bus = new ScriptedBus(_ => Timeout);
+        MemoryGroup group = Group(bus);
+        group.TryAddDimms(_settings);
+        group.StartRetryTask(_settings);
+        WaitForRecheck(bus);
+        int before = bus.Transfers.Count;
+
+        Assert.True(SmbusAccessGuard.StopDetection(TimeSpan.FromSeconds(5)));
+
+        // Well under the recheck interval, with no recheck requested.
+        Assert.True(group.RetryTask.Wait(StuckBusCheck.RecheckInterval / 3));
+        Assert.Equal(before, bus.Transfers.Count);
+    }
+
+    [Fact]
+    public void A_check_read_after_the_stop_is_refused_without_a_transfer()
+    {
+        var bus = new ScriptedBus(_ => Timeout);
+        Assert.True(SmbusAccessGuard.StopDetection(TimeSpan.FromSeconds(1)));
+
+        StuckBusCheck.Read read = StuckBusCheck.ReadOnce(bus, 0x50);
+
+        Assert.Null(read.Status);
+        Assert.Empty(bus.Transfers);
+    }
+
+    [Fact]
     public void A_recheck_that_throws_keeps_the_retry_thread_going()
     {
         int throws = 0;
