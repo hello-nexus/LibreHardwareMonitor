@@ -365,6 +365,9 @@ public class SpdPageResetTests : IDisposable
     }
 
     internal static SMBusInterface Ddr5Bus(byte address) => FakeSmbus.CreateDdr5(address, hasThermalSensor: true, thermalSensorEnabled: true);
+
+    internal static SMBusInterface Ddr4Bus(byte address) => FakeSmbus.CreateDdr4(address);
+
     [Theory]
     [InlineData(-6)]
     [InlineData(-110)]
