@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using LibreHardwareMonitor.Hardware.Memory;
 using RAMSPDToolkit.I2CSMBus;
 using RAMSPDToolkit.I2CSMBus.Interop;
@@ -403,7 +404,7 @@ public class StuckBusCheckTests : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void Close_or_stop_while_the_retry_thread_waits_ends_it_without_a_transfer_or_an_event(bool close)
+    public async Task Close_or_stop_while_the_retry_thread_waits_ends_it_without_a_transfer_or_an_event(bool close)
     {
         int status = Timeout;
         var bus = new ScriptedBus(_ => Volatile.Read(ref status));
@@ -420,13 +421,13 @@ public class StuckBusCheckTests : IDisposable
             Assert.True(SmbusAccessGuard.StopDetection(TimeSpan.FromSeconds(5)));
         SmbusHealth.RecheckSignal.Set();
 
-        Assert.True(group.RetryTask.Wait(TimeSpan.FromSeconds(8)));
+        await group.RetryTask.WaitAsync(TimeSpan.FromSeconds(8));
         Assert.Equal(before, bus.Transfers.Count);
         Assert.Equal(0, _recovered);
     }
 
     [Fact]
-    public void Stopping_detection_wakes_the_retry_thread_before_the_next_recheck()
+    public async Task Stopping_detection_wakes_the_retry_thread_before_the_next_recheck()
     {
         var bus = new ScriptedBus(_ => Timeout);
         MemoryGroup group = Group(bus);
@@ -438,7 +439,7 @@ public class StuckBusCheckTests : IDisposable
         Assert.True(SmbusAccessGuard.StopDetection(TimeSpan.FromSeconds(5)));
 
         // Well under the recheck interval, with no recheck requested.
-        Assert.True(group.RetryTask.Wait(StuckBusCheck.RecheckInterval / 3));
+        await group.RetryTask.WaitAsync(StuckBusCheck.RecheckInterval / 3);
         Assert.Equal(before, bus.Transfers.Count);
     }
 
